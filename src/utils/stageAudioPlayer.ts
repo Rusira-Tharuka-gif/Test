@@ -71,8 +71,25 @@ export class StageAudioPlayer {
   // Active downstream graph tracking for seamless format switches & clean shutdown
   private activeMasterSum: GainNode | null = null;
   private activeCleanupNodes: AudioNode[] = [];
+  private workletNode: AudioWorkletNode | null = null;
+  private usingWorkletGraph = false;
+  private loadedWorkletCtx: WeakSet<AudioContext> = new WeakSet();
+  private workletLoadPromise: Promise<boolean> | null = null;
   private graphBuiltForFormat: ExportFormat | null = null;
   private graphBuiltForChannels = 0;
+  private graphBuiltForDiscreteOut = false;
+
+  private readonly handleDeviceChange = () => {
+    if (!this.ctx || this.ctx.state === 'closed' || !this.mediaSource || !this.activeMasterSum) {
+      return;
+    }
+    const maxDestCh = this.ctx.destination.maxChannelCount || 2;
+    const shouldDiscrete = maxDestCh >= 6;
+    if (shouldDiscrete !== this.graphBuiltForDiscreteOut) {
+      this.rebuildSpatialGraph(this.ctx);
+    }
+  };
+  private deviceChangeBound = false;
 
   private rafId: number | null = null;
   private isPlaying = false;
@@ -109,7 +126,51 @@ export class StageAudioPlayer {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
     }
+    if (!this.deviceChangeBound && typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', this.handleDeviceChange);
+      this.deviceChangeBound = true;
+    }
     return this.ctx;
+  }
+
+  private async ensureWorkletLoaded(ctx: AudioContext): Promise<boolean> {
+    if (this.loadedWorkletCtx.has(ctx)) {
+      return true;
+    }
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+      return false;
+    }
+    if (!this.workletLoadPromise) {
+      this.workletLoadPromise = import('../workers/spatialPlayback.worklet.ts?worker&url')
+        .then((mod) => ctx.audioWorklet.addModule(mod.default))
+        .then(() => {
+          this.loadedWorkletCtx.add(ctx);
+          return true;
+        })
+        .catch(() => false)
+        .finally(() => {
+          this.workletLoadPromise = null;
+        });
+    }
+    return this.workletLoadPromise;
+  }
+
+  getOutputRoutingInfo(): {
+    hardwareChannels: number;
+    mode: 'discrete-5.1' | 'stereo-downmix';
+    engine: 'audioworklet' | 'biquad' | '8d-binaural';
+  } {
+    const hwCh = this.ctx?.destination.maxChannelCount || 2;
+    return {
+      hardwareChannels: hwCh,
+      mode: hwCh >= 6 ? 'discrete-5.1' : 'stereo-downmix',
+      engine:
+        this.exportFormat === '8d-spatial'
+          ? '8d-binaural'
+          : this.usingWorkletGraph
+            ? 'audioworklet'
+            : 'biquad',
+    };
   }
 
   private ensureMediaElement(): HTMLAudioElement {
@@ -318,7 +379,14 @@ export class StageAudioPlayer {
     this.exportFormat = exportFormat;
     this.orbitPeriodSec = nextPeriod;
 
-    if (this.busGains && this.ctx) {
+    if (this.workletNode) {
+      this.workletNode.port.postMessage({
+        type: 'config',
+        gains: computeEffectiveChannelGains(channels),
+        profile: upmixProfile,
+        isDiscrete6Ch: this.trackChannels >= 6,
+      });
+    } else if (this.busGains && this.ctx) {
       this.applyBusGains(this.ctx, this.busGains);
     }
 
@@ -394,6 +462,16 @@ export class StageAudioPlayer {
         // Ignore already disconnected node
       }
     }
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {
+        // Ignore worklet cleanup errors
+      }
+      this.workletNode = null;
+    }
+    this.usingWorkletGraph = false;
     this.activeCleanupNodes = [];
     this.busGains = null;
     this.leftAnalyser = null;
@@ -409,6 +487,7 @@ export class StageAudioPlayer {
     this.binauralDelayR = null;
     this.graphBuiltForFormat = null;
     this.graphBuiltForChannels = 0;
+    this.graphBuiltForDiscreteOut = false;
   }
 
   private rebuildSpatialGraph(ctx: AudioContext) {
@@ -712,12 +791,12 @@ export class StageAudioPlayer {
       pinnaFilter.connect(centerAnalyser);
 
       if (useDiscreteSixOut) {
-        pinnaFilter.connect(busGains.FL);
-        pinnaFilter.connect(busGains.FR);
+        binauralSplit.connect(busGains.FL, 0);
+        binauralSplit.connect(busGains.FR, 1);
         pinnaFilter.connect(busGains.C);
         lowAnalyser.connect(busGains.LFE);
-        pinnaFilter.connect(busGains.SL);
-        pinnaFilter.connect(busGains.SR);
+        binauralSplit.connect(busGains.SL, 0);
+        binauralSplit.connect(busGains.SR, 1);
         routeBusOutputs();
       } else {
         const subGain = ctx.createGain();
@@ -752,6 +831,77 @@ export class StageAudioPlayer {
         hallDamp,
         hallGain,
       );
+    } else if (this.loadedWorkletCtx.has(ctx) && typeof AudioWorkletNode !== 'undefined') {
+      // Unified real-time 5.1 AudioWorklet running the exact same StreamingMatrixUpmix51 DSP as export
+      const workletNode = new AudioWorkletNode(ctx, 'surroundx-matrix-51', {
+        numberOfInputs: 1,
+        numberOfOutputs: 2,
+        outputChannelCount: [6, 2],
+        channelCount: this.trackChannels >= 6 ? 6 : 2,
+        channelCountMode: 'explicit',
+        channelInterpretation: 'discrete',
+        processorOptions: {
+          gains: computeEffectiveChannelGains(this.channels),
+          profile: this.upmixProfile,
+          isDiscrete6Ch: this.trackChannels >= 6,
+        },
+      });
+
+      const outSixSplitter = ctx.createChannelSplitter(6);
+      try {
+        outSixSplitter.channelCount = 6;
+        outSixSplitter.channelCountMode = 'explicit';
+        outSixSplitter.channelInterpretation = 'discrete';
+      } catch {
+        // Safe fallback on mobile browsers
+      }
+
+      sourceNode.connect(workletNode);
+      workletNode.connect(outSixSplitter, 0, 0);
+
+      outSixSplitter.connect(leftAnalyser, 0);
+      outSixSplitter.connect(rightAnalyser, 1);
+      outSixSplitter.connect(centerAnalyser, 2);
+      outSixSplitter.connect(lowAnalyser, 3);
+      outSixSplitter.connect(slAnalyser, 4);
+      outSixSplitter.connect(srAnalyser, 5);
+
+      if (useDiscreteSixOut) {
+        const sixMerger = ctx.createChannelMerger(6);
+        try {
+          sixMerger.channelCount = 6;
+          sixMerger.channelCountMode = 'explicit';
+          sixMerger.channelInterpretation = 'discrete';
+        } catch {
+          // Safe fallback
+        }
+        leftAnalyser.connect(sixMerger, 0, 0);
+        rightAnalyser.connect(sixMerger, 0, 1);
+        centerAnalyser.connect(sixMerger, 0, 2);
+        lowAnalyser.connect(sixMerger, 0, 3);
+        slAnalyser.connect(sixMerger, 0, 4);
+        srAnalyser.connect(sixMerger, 0, 5);
+        sixMerger.connect(masterSum);
+        cleanupNodes.push(sixMerger);
+      } else {
+        // Clean ITU-R BS.775 downmix from Output 1 goes to stereo hardware;
+        // silent 0-gain sink ensures Web Audio pulls all 6 per-channel Analysers cleanly
+        workletNode.connect(masterSum, 1, 0);
+        const meterTapSink = ctx.createGain();
+        meterTapSink.gain.value = 0;
+        leftAnalyser.connect(meterTapSink);
+        rightAnalyser.connect(meterTapSink);
+        centerAnalyser.connect(meterTapSink);
+        lowAnalyser.connect(meterTapSink);
+        slAnalyser.connect(meterTapSink);
+        srAnalyser.connect(meterTapSink);
+        meterTapSink.connect(ctx.destination);
+        cleanupNodes.push(meterTapSink);
+      }
+
+      this.workletNode = workletNode;
+      this.usingWorkletGraph = true;
+      cleanupNodes.push(workletNode, outSixSplitter);
     } else if (this.trackChannels >= 6) {
       splitter.connect(leftAnalyser, 0);
       leftAnalyser.connect(busGains.FL);
@@ -774,6 +924,7 @@ export class StageAudioPlayer {
 
       routeBusOutputs();
     } else {
+      // Phase-clean Biquad fallback when AudioWorklet is unavailable
       const createLR4Pair = (
         type: BiquadFilterType,
         frequency: number,
@@ -791,15 +942,15 @@ export class StageAudioPlayer {
         return { input: b1, output: b2 };
       };
 
-      const lLow = createLR4Pair('lowpass', 150);
-      const lAbove = createLR4Pair('highpass', 150);
-      const lVocal = createLR4Pair('lowpass', 6500);
-      const lAir = createLR4Pair('highpass', 6500);
+      const lLow = createLR4Pair('lowpass', 175);
+      const lAbove = createLR4Pair('highpass', 175);
+      const lVocal = createLR4Pair('lowpass', 5500);
+      const lAir = createLR4Pair('highpass', 5500);
 
-      const rLow = createLR4Pair('lowpass', 150);
-      const rAbove = createLR4Pair('highpass', 150);
-      const rVocal = createLR4Pair('lowpass', 6500);
-      const rAir = createLR4Pair('highpass', 6500);
+      const rLow = createLR4Pair('lowpass', 175);
+      const rAbove = createLR4Pair('highpass', 175);
+      const rVocal = createLR4Pair('lowpass', 5500);
+      const rAir = createLR4Pair('highpass', 5500);
 
       splitter.connect(lLow.input, leftIdx);
       splitter.connect(lAbove.input, leftIdx);
@@ -819,7 +970,7 @@ export class StageAudioPlayer {
       centerAnalyser.connect(busGains.C);
 
       const vocalCancelGain = ctx.createGain();
-      vocalCancelGain.gain.value = -0.92;
+      vocalCancelGain.gain.value = -0.68;
       vocalMonoSum.connect(vocalCancelGain);
 
       const frontLSum = ctx.createGain();
@@ -842,99 +993,45 @@ export class StageAudioPlayer {
 
       splitter.connect(monoSum, leftIdx);
       splitter.connect(monoSum, rightIdx);
+      lfeFilter1.frequency.value = 115;
+      lfeFilter2.frequency.value = 115;
       monoSum.connect(lfeFilter1);
       lfeFilter1.connect(lfeFilter2);
       lfeFilter2.connect(lowAnalyser);
       lowAnalyser.connect(busGains.LFE);
 
-      // Extract surround side difference from >150 Hz LR4-filtered L/R so <150 Hz bass stays isolated in LFE
-      const rightInverter = ctx.createGain();
-      rightInverter.gain.value = -1.0;
-      rAbove.output.connect(rightInverter);
+      // Directional mid-cancelled surround (L in SL, R in SR, clean Haas delay, zero slapback echo)
+      const surrMidCancel = ctx.createGain();
+      surrMidCancel.gain.value = -0.88;
+      vocalMonoSum.connect(surrMidCancel);
 
-      const sideDiffSum = ctx.createGain();
-      sideDiffSum.gain.value = 0.92;
-      lAbove.output.connect(sideDiffSum);
-      rightInverter.connect(sideDiffSum);
+      const slMix = ctx.createGain();
+      slMix.gain.value = 0.85;
+      lAbove.output.connect(slMix);
+      surrMidCancel.connect(slMix);
 
-      const srInverter = ctx.createGain();
-      srInverter.gain.value = -1.0;
-      sideDiffSum.connect(srInverter);
+      const srMix = ctx.createGain();
+      srMix.gain.value = 0.85;
+      rAbove.output.connect(srMix);
+      surrMidCancel.connect(srMix);
 
-      const slAllPass = ctx.createBiquadFilter();
-      slAllPass.type = 'allpass';
-      slAllPass.frequency.value = 680;
-      slAllPass.Q.value = 0.8;
+      slHp.frequency.value = 150;
+      srHp.frequency.value = 150;
+      slLp.frequency.value = 9500;
+      srLp.frequency.value = 9500;
+      slDelay.delayTime.value = 0.011;
+      srDelay.delayTime.value = 0.015;
 
-      const srAllPass = ctx.createBiquadFilter();
-      srAllPass.type = 'allpass';
-      srAllPass.frequency.value = 1120;
-      srAllPass.Q.value = 0.8;
-
-      const slDirectGain = ctx.createGain();
-      slDirectGain.gain.value = 0.78;
-      const srDirectGain = ctx.createGain();
-      srDirectGain.gain.value = 0.78;
-
-      const slEchoDamp = ctx.createBiquadFilter();
-      slEchoDamp.type = 'lowpass';
-      slEchoDamp.frequency.value = 3800;
-      const srEchoDamp = ctx.createBiquadFilter();
-      srEchoDamp.type = 'lowpass';
-      srEchoDamp.frequency.value = 3800;
-
-      const slEchoTap1 = ctx.createDelay(0.15);
-      slEchoTap1.delayTime.value = 0.036;
-      const slEchoGain1 = ctx.createGain();
-      slEchoGain1.gain.value = 0.36;
-
-      const slEchoTap2 = ctx.createDelay(0.15);
-      slEchoTap2.delayTime.value = 0.062;
-      const slEchoGain2 = ctx.createGain();
-      slEchoGain2.gain.value = 0.22;
-
-      const srEchoTap1 = ctx.createDelay(0.15);
-      srEchoTap1.delayTime.value = 0.044;
-      const srEchoGain1 = ctx.createGain();
-      srEchoGain1.gain.value = 0.36;
-
-      const srEchoTap2 = ctx.createDelay(0.15);
-      srEchoTap2.delayTime.value = 0.074;
-      const srEchoGain2 = ctx.createGain();
-      srEchoGain2.gain.value = 0.22;
-
-      sideDiffSum.connect(slHp);
+      slMix.connect(slHp);
       slHp.connect(slLp);
-      slLp.connect(slAllPass);
-
-      slAllPass.connect(slDelay);
-      slDelay.connect(slDirectGain);
-      slDirectGain.connect(slAnalyser);
-
-      slAllPass.connect(slEchoDamp);
-      slEchoDamp.connect(slEchoTap1);
-      slEchoTap1.connect(slEchoGain1);
-      slEchoGain1.connect(slAnalyser);
-      slEchoDamp.connect(slEchoTap2);
-      slEchoTap2.connect(slEchoGain2);
-      slEchoGain2.connect(slAnalyser);
+      slLp.connect(slDelay);
+      slDelay.connect(slAnalyser);
       slAnalyser.connect(busGains.SL);
 
-      srInverter.connect(srHp);
+      srMix.connect(srHp);
       srHp.connect(srLp);
-      srLp.connect(srAllPass);
-
-      srAllPass.connect(srDelay);
-      srDelay.connect(srDirectGain);
-      srDirectGain.connect(srAnalyser);
-
-      srAllPass.connect(srEchoDamp);
-      srEchoDamp.connect(srEchoTap1);
-      srEchoTap1.connect(srEchoGain1);
-      srEchoGain1.connect(srAnalyser);
-      srEchoDamp.connect(srEchoTap2);
-      srEchoTap2.connect(srEchoGain2);
-      srEchoGain2.connect(srAnalyser);
+      srLp.connect(srDelay);
+      srDelay.connect(srAnalyser);
       srAnalyser.connect(busGains.SR);
 
       routeBusOutputs();
@@ -943,23 +1040,9 @@ export class StageAudioPlayer {
         vocalCancelGain,
         frontLSum,
         frontRSum,
-        rightInverter,
-        sideDiffSum,
-        srInverter,
-        slAllPass,
-        srAllPass,
-        slDirectGain,
-        srDirectGain,
-        slEchoDamp,
-        srEchoDamp,
-        slEchoTap1,
-        slEchoGain1,
-        slEchoTap2,
-        slEchoGain2,
-        srEchoTap1,
-        srEchoGain1,
-        srEchoTap2,
-        srEchoGain2,
+        surrMidCancel,
+        slMix,
+        srMix,
       );
     }
 
@@ -975,6 +1058,7 @@ export class StageAudioPlayer {
     this.spectrumAnalyser = spectrumAnalyser;
     this.graphBuiltForFormat = this.exportFormat;
     this.graphBuiltForChannels = this.trackChannels;
+    this.graphBuiltForDiscreteOut = useDiscreteSixOut;
   }
 
   async play() {
@@ -984,8 +1068,13 @@ export class StageAudioPlayer {
       await ctx.resume();
     }
 
+    const workletReady = await this.ensureWorkletLoaded(ctx);
+    const needsWorkletUpgrade =
+      this.exportFormat !== '8d-spatial' && workletReady && !this.usingWorkletGraph;
+
     if (
       !this.activeMasterSum ||
+      needsWorkletUpgrade ||
       this.graphBuiltForFormat !== this.exportFormat ||
       this.graphBuiltForChannels !== this.trackChannels
     ) {
@@ -1209,16 +1298,27 @@ export class StageAudioPlayer {
 
           this.onLevelsCallback?.(orbitalLevels);
         } else {
-          const levels: ChannelLevels = {
-            FL: Math.min(1, rmsL * gains.FL),
-            FR: Math.min(1, rmsR * gains.FR),
-            C: Math.min(1, rmsCenter * centerWeight * gains.C),
-            LFE: rawBass,
-            SL: Math.min(1, rmsSL * surroundWeight * gains.SL),
-            SR: Math.min(1, rmsSR * surroundWeight * gains.SR),
-            lfeBeat: gains.LFE <= 0.001 ? 0 : beatRes.beat,
-            spectrum: this.spectrumBands,
-          };
+          const levels: ChannelLevels = this.usingWorkletGraph
+            ? {
+                FL: gains.FL <= 0.001 ? 0 : Math.min(1, rmsL),
+                FR: gains.FR <= 0.001 ? 0 : Math.min(1, rmsR),
+                C: gains.C <= 0.001 ? 0 : Math.min(1, rmsCenter),
+                LFE: gains.LFE <= 0.001 ? 0 : rawBass,
+                SL: gains.SL <= 0.001 ? 0 : Math.min(1, rmsSL),
+                SR: gains.SR <= 0.001 ? 0 : Math.min(1, rmsSR),
+                lfeBeat: gains.LFE <= 0.001 ? 0 : beatRes.beat,
+                spectrum: this.spectrumBands,
+              }
+            : {
+                FL: Math.min(1, rmsL * gains.FL),
+                FR: Math.min(1, rmsR * gains.FR),
+                C: Math.min(1, rmsCenter * centerWeight * gains.C),
+                LFE: rawBass,
+                SL: Math.min(1, rmsSL * surroundWeight * gains.SL),
+                SR: Math.min(1, rmsSR * surroundWeight * gains.SR),
+                lfeBeat: gains.LFE <= 0.001 ? 0 : beatRes.beat,
+                spectrum: this.spectrumBands,
+              };
           this.onLevelsCallback?.(levels);
         }
       }
@@ -1322,6 +1422,10 @@ export class StageAudioPlayer {
   dispose() {
     this.stop();
     this.tearDownSpatialGraph();
+    if (this.deviceChangeBound && typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.handleDeviceChange);
+      this.deviceChangeBound = false;
+    }
     if (this.mediaSource) {
       try {
         this.mediaSource.disconnect();

@@ -15,6 +15,7 @@ import {
   decodePcmWavToChannels,
   DISCRETE_51_CHANNEL_INDEX,
   DISCRETE_51_CHANNEL_ORDER,
+  downmixSixChannelsToStereo,
   encodeMatrixUpmixStereoToSixChannelWav,
   encodeSixChannelPcmWav,
   encodeStereo8dBinauralWavChunks,
@@ -675,6 +676,156 @@ test('DISCRETE_51_CHANNEL_INDEX matches canonical 5.1 slot mapping in encodeSixC
   }
 });
 
+test('uncorrelated stereo L/R instruments route directionally to SL and SR without SL=-SR cross-bleed', () => {
+  const sr = 48000;
+  const n = sr; // 1.0s
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    left[i] = Math.sin((2 * Math.PI * 440 * i) / sr) * 0.6;
+    right[i] = Math.sin((2 * Math.PI * 660 * i) / sr) * 0.6;
+  }
 
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmixed = matrixUpmixStereoToSixChannels(left, right, gains, 'cinema-pro', sr);
 
+  const measureTone = (buf: Float32Array, freqHz: number): number => {
+    const start = Math.floor(sr * 0.2);
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < buf.length; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (buf.length - start);
+  };
 
+  const sl440 = measureTone(upmixed[4], 440);
+  const sl660 = measureTone(upmixed[4], 660);
+  const sr660 = measureTone(upmixed[5], 660);
+  const sr440 = measureTone(upmixed[5], 440);
+
+  assert.ok(sl440 > 0.25 && sl660 < 0.01, `Expected SL isolated to 440 Hz Left (440=${sl440}, 660=${sl660})`);
+  assert.ok(sr660 > 0.25 && sr440 < 0.01, `Expected SR isolated to 660 Hz Right (660=${sr660}, 440=${sr440})`);
+});
+
+test('cinema-pro and direct-discrete surrounds stay crisp without hollow 30-80ms slapback echoes', () => {
+  const sr = 48000;
+  const n = Math.round(sr * 0.25); // 250ms
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  // 5ms panned transient impulse at t = 20ms..25ms
+  const pulseStart = Math.round(sr * 0.02);
+  const pulseEnd = Math.round(sr * 0.025);
+  for (let i = pulseStart; i < pulseEnd; i++) {
+    const w = Math.sin((Math.PI * (i - pulseStart)) / (pulseEnd - pulseStart));
+    left[i] = w * Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.8;
+  }
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  for (const profile of ['cinema-pro', 'direct-discrete'] as const) {
+    const upmixed = matrixUpmixStereoToSixChannels(left, right, gains, profile, sr);
+    const sl = upmixed[4];
+
+    // Check delayed window [55ms .. 120ms] where old 36ms/62ms echoes + allpass tail spiked
+    let tailPeak = 0;
+    const echoWinStart = Math.round(sr * 0.055);
+    const echoWinEnd = Math.round(sr * 0.12);
+    for (let i = echoWinStart; i < echoWinEnd; i++) {
+      const a = Math.abs(sl[i]);
+      if (a > tailPeak) tailPeak = a;
+    }
+    assert.ok(
+      tailPeak < 0.01,
+      `Expected ${profile} SL to be free of hollow 36-74ms slapback echo (peak=${tailPeak})`,
+    );
+  }
+});
+
+test('wide stereo mix preserves front FL/FR width without stereo collapse into Center', () => {
+  const sr = 48000;
+  const n = sr;
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  // Moderately correlated wide track (vCorrNorm ~ 0.25): shared warm pad + strong distinct L/R mid instruments
+  for (let i = 0; i < n; i++) {
+    const shared = Math.sin((2 * Math.PI * 420 * i) / sr) * 0.22;
+    const midL = Math.sin((2 * Math.PI * 820 * i) / sr) * 0.45;
+    const midR = Math.sin((2 * Math.PI * 990 * i) / sr) * 0.45;
+    left[i] = shared + midL;
+    right[i] = shared + midR;
+  }
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmixed = matrixUpmixStereoToSixChannels(left, right, gains, 'cinema-pro', sr);
+  const rms = computeSixChannelRmsSummary(upmixed);
+
+  assert.ok(rms.FL > 0.28, `Expected FL to retain strong wide mid presence (got ${rms.FL})`);
+  assert.ok(rms.FR > 0.28, `Expected FR to retain strong wide mid presence (got ${rms.FR})`);
+  assert.ok(rms.C < 0.12, `Expected gentle C extraction without collapsing wide stereo (got ${rms.C})`);
+});
+
+test('downmixSixChannelsToStereo maps ITU-R BS.775 channels accurately and honors SL/SR solo isolation', () => {
+  const n = 128;
+  const z = new Float32Array(n);
+  const sl = new Float32Array(n).fill(0.8);
+  const c = new Float32Array(n).fill(0.5);
+  const outL = new Float32Array(n);
+  const outR = new Float32Array(n);
+
+  // Solo SL -> Left only
+  downmixSixChannelsToStereo(z, z, z, z, sl, z, outL, outR, n, 0);
+  assert.ok(outL[10] > 0.35 && Math.abs(outR[10]) < 1e-6);
+
+  // Center -> equal Left and Right
+  downmixSixChannelsToStereo(z, z, c, z, z, z, outL, outR, n, 0);
+  assert.ok(Math.abs(outL[10] - outR[10]) < 1e-6 && outL[10] > 0.2);
+});
+
+test('StreamingMatrixUpmix51.processStereoBlockToSixAndDownmix handles dynamic setMixConfig cleanly', () => {
+  const sr = 48000;
+  const blockSize = 128;
+  const defaultGains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const proc = new StreamingMatrixUpmix51(defaultGains, 'cinema-pro', sr);
+
+  const fl = new Float32Array(blockSize);
+  const fr = new Float32Array(blockSize);
+  const c = new Float32Array(blockSize);
+  const lfe = new Float32Array(blockSize);
+  const sl = new Float32Array(blockSize);
+  const srOut = new Float32Array(blockSize);
+  const stL = new Float32Array(blockSize);
+  const stR = new Float32Array(blockSize);
+
+  const inL = new Float32Array(blockSize);
+  const inR = new Float32Array(blockSize);
+
+  // Feed centered 600 Hz tone over several blocks
+  let phase = 0;
+  const feedBlocks = (blocks: number) => {
+    for (let b = 0; b < blocks; b++) {
+      for (let i = 0; i < blockSize; i++) {
+        const s = Math.sin((2 * Math.PI * 600 * phase) / sr) * 0.6;
+        inL[i] = s;
+        inR[i] = s;
+        phase++;
+      }
+      proc.processStereoBlockToSixAndDownmix(inL, inR, fl, fr, c, lfe, sl, srOut, stL, stR, blockSize);
+    }
+  };
+
+  feedBlocks(16);
+  let cActiveRms = 0;
+  for (let i = 0; i < blockSize; i++) cActiveRms += c[i] * c[i];
+  cActiveRms = Math.sqrt(cActiveRms / blockSize);
+  assert.ok(cActiveRms > 0.3, `Expected active C output from worklet processor (${cActiveRms})`);
+
+  // Mute Center dynamically & ramp down over ~30ms (12 blocks)
+  proc.setMixConfig({ ...defaultGains, C: 0 }, 'ambient-hall');
+  feedBlocks(16);
+  let cMutedRms = 0;
+  for (let i = 0; i < blockSize; i++) cMutedRms += c[i] * c[i];
+  cMutedRms = Math.sqrt(cMutedRms / blockSize);
+  assert.ok(cMutedRms < 0.05, `Expected muted C to ramp down cleanly (${cMutedRms})`);
+});

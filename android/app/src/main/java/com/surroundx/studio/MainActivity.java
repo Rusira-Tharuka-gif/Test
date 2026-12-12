@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
         if (this.bridge != null) {
             WebView webView = this.bridge.getWebView();
             if (webView != null) {
+                webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
                 webView.setDownloadListener(new DownloadListener() {
                     @Override
                     public void onDownloadStart(

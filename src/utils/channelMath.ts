@@ -965,37 +965,72 @@ function biquadInPlace(
 }
 
 /**
+ * ITU-R BS.775 stereo fold-down from discrete 5.1 surround channels [FL, FR, C, LFE, SL, SR].
+ * Keeps SL mapped to Left and SR mapped to Right cleanly without phase-inverted cross-bleed.
+ */
+export function downmixSixChannelsToStereo(
+  fl: Float32Array,
+  fr: Float32Array,
+  c: Float32Array,
+  lfe: Float32Array,
+  sl: Float32Array,
+  sr: Float32Array,
+  outL: Float32Array,
+  outR: Float32Array,
+  count: number,
+  offset = 0,
+): void {
+  for (let i = 0; i < count; i++) {
+    const idx = offset + i;
+    const cScaled = c[idx] * Math.SQRT1_2;
+    const lfeScaled = lfe[idx] * 0.55;
+    const rawL = (fl[idx] + cScaled + lfeScaled + sl[idx] * 0.65) * 0.78;
+    const rawR = (fr[idx] + cScaled + lfeScaled + sr[idx] * 0.65) * 0.78;
+    outL[idx] = rawL > -0.88 && rawL < 0.88 ? rawL : Math.tanh(rawL / 0.95) * 0.95;
+    outR[idx] = rawR > -0.88 && rawR < 0.88 ? rawR : Math.tanh(rawR / 0.95) * 0.95;
+  }
+}
+
+/**
  * True Pro Logic II active spatial matrix upmixing processor for 5.1 channel surround.
  * Channel order: [0: FL, 1: FR, 2: C, 3: LFE, 4: SL, 5: SR]
  *
- * Architecture & DSP stages:
- * 1. Phase-Coherent 3-Band LR4 Crossover (150 Hz & 6.5 kHz):
- *    Splits Left & Right cleanly into Low Beat (<150 Hz), Vocal/Mid (150 Hz-6.5 kHz), and Air/Cymbal (>6.5 kHz)
- *    with exact Linkwitz-Riley magnitude summation and zero comb filtering.
- * 2. Strict Lead Vocal Center Isolation (C):
- *    Measures mid/side dominance and cross-correlation specifically inside the 150 Hz-6.5 kHz vocal band
- *    so centered lead vocals route strictly to Center (C) even while wide beats, reverb, and hi-hats play.
- * 3. Front Soundstage Music/Beat/Reverb Separation (FL / FR):
- *    Cancels centered lead vocals exclusively inside the 150 Hz-6.5 kHz vocal band with matched phase,
- *    preserving 100% of kick/beat punch (<150 Hz), crisp percussion/echoes (>6.5 kHz), and stereo instruments/reverb
- *    without vocal muddiness or front-heavy anti-phase bleed.
- * 4. Surround Ambient & Reverb Routing (SL / SR):
- *    Extracts out-of-phase stereo differences, reverb tails, and echoes (80 Hz-16 kHz) with 12ms/18ms Haas delays,
- *    strictly gated against centered vocal bleed.
- * 5. Clean Subwoofer Filtering (LFE):
- *    Cascaded 4th-order (-24 dB/oct) Linkwitz-Riley Low-Pass Filter at 120 Hz isolates pure sub-bass (<120 Hz).
+ * Shared cleanly between both offline export workers and real-time AudioWorklet live audition so
+ * channel separation never drifts between web, desktop, mobile APK, and exported 5.1 bitstreams:
+ * 1. Phase-Coherent 3-Band LR4 Crossover (175 Hz & 5.5 kHz) + 65 Hz main sub-rumble trim.
+ * 2. Calibrated Center Isolation (C) preserving mid-band stereo width on FL/FR (no stereo collapse).
+ * 3. Directional Mid-Cancelled Surround Separation (SL / SR) keeping left instruments in SL and
+ *    right instruments in SR without inverted -side swap, metallic allpass, or hollow echoes.
+ * 4. Pure 4th-order 115 Hz LR4 LFE low-pass subwoofer isolation.
  */
 export class StreamingMatrixUpmix51 {
-  private readonly gains: Record<ChannelId, number>;
-  private readonly profile: UpmixProfile;
+  private readonly sampleRate: number;
+  private profile: UpmixProfile;
+
+  // Target vs smoothed effective channel gains (no ramp latency at initial sample 0)
+  private tgtGFL: number;
+  private tgtGFR: number;
+  private tgtGC: number;
+  private tgtGLFE: number;
+  private tgtGSL: number;
+  private tgtGSR: number;
+
+  private curGFL: number;
+  private curGFR: number;
+  private curGC: number;
+  private curGLFE: number;
+  private curGSL: number;
+  private curGSR: number;
+  private readonly gainSmoothAlpha: number;
 
   private readonly lfeC: BiquadCoeffs;
-  private readonly lp150C: BiquadCoeffs;
-  private readonly hp150C: BiquadCoeffs;
-  private readonly lp6500C: BiquadCoeffs;
-  private readonly hp6500C: BiquadCoeffs;
-  // 18 cascaded biquads (9 LR4 stages) * 4 state variables [x1, x2, y1, y2] = 72 doubles
-  private readonly fltState = new Float64Array(72);
+  private readonly hpSubC: BiquadCoeffs;
+  private readonly lp175C: BiquadCoeffs;
+  private readonly hp175C: BiquadCoeffs;
+  private readonly lp5500C: BiquadCoeffs;
+  private readonly hp5500C: BiquadCoeffs;
+  // 20 cascaded biquads * 4 state variables [x1, x2, y1, y2] = 80 doubles
+  private readonly fltState = new Float64Array(80);
 
   // Reusable L1-cache-resident sub-block scratch buffers
   private readonly bufLLow = new Float64Array(BLOCK_FRAMES);
@@ -1016,7 +1051,7 @@ export class StreamingMatrixUpmix51 {
   private srHpPrevX = 0;
   private srHpPrevY = 0;
 
-  private readonly alphaSurLp: number;
+  private alphaSurLp = 0;
   private slLpY = 0;
   private srLpY = 0;
 
@@ -1035,112 +1070,173 @@ export class StreamingMatrixUpmix51 {
   private vPwrS = 0;
   private vPwrCross = 0;
 
-  private readonly apLenSL: number;
-  private readonly apLenSR: number;
-  private readonly apBufSL: Float32Array;
-  private readonly apBufSR: Float32Array;
-  private apIdxSL = 0;
-  private apIdxSR = 0;
-  private readonly apGain = 0.55;
-
-  private readonly tapDirectSL: number;
-  private readonly tapEcho1SL: number;
-  private readonly tapEcho2SL: number;
+  private tapDirectSL = 0;
+  private tapDirectSR = 0;
+  private readonly tapDiffSL: number;
+  private readonly tapDiffSR: number;
   private readonly ringSL: Float32Array;
   private readonly ringLenSL: number;
   private idxSL = 0;
 
-  private readonly tapDirectSR: number;
-  private readonly tapEcho1SR: number;
-  private readonly tapEcho2SR: number;
   private readonly ringSR: Float32Array;
   private readonly ringLenSR: number;
   private idxSR = 0;
 
-  private readonly centerAmt: number;
-  private readonly vocalCancel: number;
-  private readonly stereoWidthBoost: number;
-  private readonly frontBeatAirGain: number;
-  private readonly surroundGain: number;
-  private readonly lfeBoost: number;
-  private readonly antiPhaseMask: number;
+  private centerAmt = 1.04;
+  private vocalCancel = 0.96;
+  private stereoWidthBoost = 0.14;
+  private frontBeatAirGain = 1.0;
+  private surroundGain = 0.92;
+  private lfeBoost = 0.94;
+  private antiPhaseMask = 1.0;
+  private airSurrWeight = 0.24;
+  private earlyDiffMix = 0;
 
   constructor(
     gains: Record<ChannelId, number>,
     profile: UpmixProfile,
     sampleRate = 48000,
   ) {
-    this.gains = gains;
+    this.sampleRate = sampleRate;
     this.profile = profile;
 
-    this.lfeC = createButterworthLpfCoeffs(110, sampleRate);
-    this.lp150C = createButterworthLpfCoeffs(150, sampleRate);
-    this.hp150C = createButterworthHpfCoeffs(150, sampleRate);
-    this.lp6500C = createButterworthLpfCoeffs(6500, sampleRate);
-    this.hp6500C = createButterworthHpfCoeffs(6500, sampleRate);
+    this.tgtGFL = gains.FL;
+    this.tgtGFR = gains.FR;
+    this.tgtGC = gains.C;
+    this.tgtGLFE = gains.LFE;
+    this.tgtGSL = gains.SL;
+    this.tgtGSR = gains.SR;
+
+    this.curGFL = gains.FL;
+    this.curGFR = gains.FR;
+    this.curGC = gains.C;
+    this.curGLFE = gains.LFE;
+    this.curGSL = gains.SL;
+    this.curGSR = gains.SR;
+
+    this.gainSmoothAlpha = 1 - Math.exp(-1 / (sampleRate * 0.015));
+
+    this.lfeC = createButterworthLpfCoeffs(115, sampleRate);
+    this.hpSubC = createButterworthHpfCoeffs(65, sampleRate);
+    this.lp175C = createButterworthLpfCoeffs(175, sampleRate);
+    this.hp175C = createButterworthHpfCoeffs(175, sampleRate);
+    this.lp5500C = createButterworthLpfCoeffs(5500, sampleRate);
+    this.hp5500C = createButterworthHpfCoeffs(5500, sampleRate);
 
     const dt = 1 / sampleRate;
-    const rcSurHp = 1 / (2 * Math.PI * 110);
+    const rcSurHp = 1 / (2 * Math.PI * 150);
     this.alphaSurHp = rcSurHp / (rcSurHp + dt);
-    const rcSurLp = 1 / (2 * Math.PI * 13500);
-    this.alphaSurLp = dt / (rcSurLp + dt);
-    const rcEchoDamp = 1 / (2 * Math.PI * 3800);
+    const rcEchoDamp = 1 / (2 * Math.PI * 2600);
     this.alphaEchoDamp = dt / (rcEchoDamp + dt);
 
     this.pwrSmooth = Math.exp(-1 / (sampleRate * 0.008));
     this.pwrAlpha = 1 - this.pwrSmooth;
 
-    this.apLenSL = Math.max(4, Math.round(sampleRate * 0.0043));
-    this.apLenSR = Math.max(4, Math.round(sampleRate * 0.0067));
-    this.apBufSL = new Float32Array(this.apLenSL);
-    this.apBufSR = new Float32Array(this.apLenSR);
-
-    this.tapDirectSL = Math.max(1, Math.round(sampleRate * 0.014));
-    this.tapEcho1SL = Math.max(2, Math.round(sampleRate * 0.036));
-    this.tapEcho2SL = Math.max(3, Math.round(sampleRate * 0.062));
-    this.ringSL = new Float32Array(this.tapEcho2SL + 1);
+    this.tapDiffSL = Math.max(2, Math.round(sampleRate * 0.026));
+    this.tapDiffSR = Math.max(2, Math.round(sampleRate * 0.031));
+    this.ringSL = new Float32Array(this.tapDiffSL + 1);
     this.ringLenSL = this.ringSL.length;
-
-    this.tapDirectSR = Math.max(1, Math.round(sampleRate * 0.022));
-    this.tapEcho1SR = Math.max(2, Math.round(sampleRate * 0.044));
-    this.tapEcho2SR = Math.max(3, Math.round(sampleRate * 0.074));
-    this.ringSR = new Float32Array(this.tapEcho2SR + 1);
+    this.ringSR = new Float32Array(this.tapDiffSR + 1);
     this.ringLenSR = this.ringSR.length;
 
-    this.centerAmt = profile === 'direct-discrete' ? 1.1 : profile === 'ambient-hall' ? 0.96 : 1.05;
-    this.vocalCancel = profile === 'direct-discrete' ? 0.99 : profile === 'ambient-hall' ? 0.92 : 0.97;
-    this.stereoWidthBoost = profile === 'direct-discrete' ? 0.12 : profile === 'ambient-hall' ? 0.22 : 0.16;
-    this.frontBeatAirGain = profile === 'ambient-hall' ? 0.94 : 1.02;
-    this.surroundGain = profile === 'direct-discrete' ? 1.22 : profile === 'ambient-hall' ? 1.48 : 1.3;
-    this.lfeBoost = profile === 'cinema-pro' ? 0.98 : profile === 'ambient-hall' ? 0.82 : 0.9;
-    this.antiPhaseMask = profile === 'ambient-hall' ? 0.85 : 1.0;
+    this.applyProfileParams(profile);
+  }
+
+  private applyProfileParams(profile: UpmixProfile): void {
+    this.profile = profile;
+    const dt = 1 / this.sampleRate;
+    if (profile === 'direct-discrete') {
+      this.centerAmt = 1.08;
+      this.vocalCancel = 0.98;
+      this.stereoWidthBoost = 0.10;
+      this.frontBeatAirGain = 1.02;
+      this.surroundGain = 0.82;
+      this.lfeBoost = 0.90;
+      this.antiPhaseMask = 1.0;
+      this.airSurrWeight = 0.34;
+      this.earlyDiffMix = 0;
+      this.tapDirectSL = Math.max(1, Math.round(this.sampleRate * 0.009));
+      this.tapDirectSR = Math.max(1, Math.round(this.sampleRate * 0.012));
+      const rcLp = 1 / (2 * Math.PI * 12000);
+      this.alphaSurLp = dt / (rcLp + dt);
+    } else if (profile === 'ambient-hall') {
+      this.centerAmt = 0.94;
+      this.vocalCancel = 0.90;
+      this.stereoWidthBoost = 0.18;
+      this.frontBeatAirGain = 0.95;
+      this.surroundGain = 1.05;
+      this.lfeBoost = 0.86;
+      this.antiPhaseMask = 0.88;
+      this.airSurrWeight = 0.28;
+      this.earlyDiffMix = 0.16;
+      this.tapDirectSL = Math.max(1, Math.round(this.sampleRate * 0.013));
+      this.tapDirectSR = Math.max(1, Math.round(this.sampleRate * 0.018));
+      const rcLp = 1 / (2 * Math.PI * 7800);
+      this.alphaSurLp = dt / (rcLp + dt);
+    } else {
+      // 'cinema-pro'
+      this.centerAmt = 1.04;
+      this.vocalCancel = 0.96;
+      this.stereoWidthBoost = 0.14;
+      this.frontBeatAirGain = 1.0;
+      this.surroundGain = 0.92;
+      this.lfeBoost = 0.94;
+      this.antiPhaseMask = 1.0;
+      this.airSurrWeight = 0.24;
+      this.earlyDiffMix = 0;
+      this.tapDirectSL = Math.max(1, Math.round(this.sampleRate * 0.011));
+      this.tapDirectSR = Math.max(1, Math.round(this.sampleRate * 0.015));
+      const rcLp = 1 / (2 * Math.PI * 9500);
+      this.alphaSurLp = dt / (rcLp + dt);
+    }
+  }
+
+  /**
+   * Dynamically updates target channel gains and/or upmix profile mid-stream without resetting
+   * filter delay state, allowing glitch-free live auditions across Web & App.
+   */
+  setMixConfig(gains: Record<ChannelId, number>, profile?: UpmixProfile): void {
+    this.tgtGFL = gains.FL;
+    this.tgtGFR = gains.FR;
+    this.tgtGC = gains.C;
+    this.tgtGLFE = gains.LFE;
+    this.tgtGSL = gains.SL;
+    this.tgtGSR = gains.SR;
+    if (profile && profile !== this.profile) {
+      this.applyProfileParams(profile);
+    }
   }
 
   private filterSubBlock(leftIn: Float32Array, rightIn: Float32Array, sOff: number, count: number): void {
     const fs = this.fltState;
-    const lp1 = this.lp150C;
-    const hp1 = this.hp150C;
-    const lp6 = this.lp6500C;
-    const hp6 = this.hp6500C;
+    const lp1 = this.lp175C;
+    const hp1 = this.hp175C;
+    const lp5 = this.lp5500C;
+    const hp5 = this.hp5500C;
+    const hpSub = this.hpSubC;
     const lfe = this.lfeC;
 
     biquadCopy(leftIn, sOff, this.bufLLow, count, lp1.b0, lp1.b1, lp1.b2, lp1.a1, lp1.a2, fs, 8);
     biquadInPlace(this.bufLLow, count, lp1.b0, lp1.b1, lp1.b2, lp1.a1, lp1.a2, fs, 12);
+    biquadInPlace(this.bufLLow, count, hpSub.b0, hpSub.b1, hpSub.b2, hpSub.a1, hpSub.a2, fs, 72);
+
     biquadCopy(leftIn, sOff, this.bufLAbove, count, hp1.b0, hp1.b1, hp1.b2, hp1.a1, hp1.a2, fs, 16);
     biquadInPlace(this.bufLAbove, count, hp1.b0, hp1.b1, hp1.b2, hp1.a1, hp1.a2, fs, 20);
-    biquadCopy64(this.bufLAbove, this.bufLVocal, count, lp6.b0, lp6.b1, lp6.b2, lp6.a1, lp6.a2, fs, 24);
-    biquadInPlace(this.bufLVocal, count, lp6.b0, lp6.b1, lp6.b2, lp6.a1, lp6.a2, fs, 28);
-    biquadCopy64(this.bufLAbove, this.bufLAir, count, hp6.b0, hp6.b1, hp6.b2, hp6.a1, hp6.a2, fs, 32);
-    biquadInPlace(this.bufLAir, count, hp6.b0, hp6.b1, hp6.b2, hp6.a1, hp6.a2, fs, 36);
+    biquadCopy64(this.bufLAbove, this.bufLVocal, count, lp5.b0, lp5.b1, lp5.b2, lp5.a1, lp5.a2, fs, 24);
+    biquadInPlace(this.bufLVocal, count, lp5.b0, lp5.b1, lp5.b2, lp5.a1, lp5.a2, fs, 28);
+    biquadCopy64(this.bufLAbove, this.bufLAir, count, hp5.b0, hp5.b1, hp5.b2, hp5.a1, hp5.a2, fs, 32);
+    biquadInPlace(this.bufLAir, count, hp5.b0, hp5.b1, hp5.b2, hp5.a1, hp5.a2, fs, 36);
 
     biquadCopy(rightIn, sOff, this.bufRLow, count, lp1.b0, lp1.b1, lp1.b2, lp1.a1, lp1.a2, fs, 40);
     biquadInPlace(this.bufRLow, count, lp1.b0, lp1.b1, lp1.b2, lp1.a1, lp1.a2, fs, 44);
+    biquadInPlace(this.bufRLow, count, hpSub.b0, hpSub.b1, hpSub.b2, hpSub.a1, hpSub.a2, fs, 76);
+
     biquadCopy(rightIn, sOff, this.bufRAbove, count, hp1.b0, hp1.b1, hp1.b2, hp1.a1, hp1.a2, fs, 48);
     biquadInPlace(this.bufRAbove, count, hp1.b0, hp1.b1, hp1.b2, hp1.a1, hp1.a2, fs, 52);
-    biquadCopy64(this.bufRAbove, this.bufRVocal, count, lp6.b0, lp6.b1, lp6.b2, lp6.a1, lp6.a2, fs, 56);
-    biquadInPlace(this.bufRVocal, count, lp6.b0, lp6.b1, lp6.b2, lp6.a1, lp6.a2, fs, 60);
-    biquadCopy64(this.bufRAbove, this.bufRAir, count, hp6.b0, hp6.b1, hp6.b2, hp6.a1, hp6.a2, fs, 64);
-    biquadInPlace(this.bufRAir, count, hp6.b0, hp6.b1, hp6.b2, hp6.a1, hp6.a2, fs, 68);
+    biquadCopy64(this.bufRAbove, this.bufRVocal, count, lp5.b0, lp5.b1, lp5.b2, lp5.a1, lp5.a2, fs, 56);
+    biquadInPlace(this.bufRVocal, count, lp5.b0, lp5.b1, lp5.b2, lp5.a1, lp5.a2, fs, 60);
+    biquadCopy64(this.bufRAbove, this.bufRAir, count, hp5.b0, hp5.b1, hp5.b2, hp5.a1, hp5.a2, fs, 64);
+    biquadInPlace(this.bufRAir, count, hp5.b0, hp5.b1, hp5.b2, hp5.a1, hp5.a2, fs, 68);
 
     const bLfe = this.bufLfe;
     for (let i = 0; i < count; i++) {
@@ -1167,11 +1263,9 @@ export class StreamingMatrixUpmix51 {
     applyEndFade: boolean,
   ): void {
     const bLLow = this.bufLLow;
-    const bLAbove = this.bufLAbove;
     const bLVoc = this.bufLVocal;
     const bLAir = this.bufLAir;
     const bRLow = this.bufRLow;
-    const bRAbove = this.bufRAbove;
     const bRVoc = this.bufRVocal;
     const bRAir = this.bufRAir;
     const bLfe = this.bufLfe;
@@ -1199,40 +1293,41 @@ export class StreamingMatrixUpmix51 {
     let slEchoDampY = this.slEchoDampY;
     let srEchoDampY = this.srEchoDampY;
 
-    const apBufSL = this.apBufSL;
-    const apBufSR = this.apBufSR;
-    const apLenSL = this.apLenSL;
-    const apLenSR = this.apLenSR;
-    const apGain = this.apGain;
-    let apIdxSL = this.apIdxSL;
-    let apIdxSR = this.apIdxSR;
-
     const ringSL = this.ringSL;
     const ringSR = this.ringSR;
     const rLenSL = this.ringLenSL;
     const rLenSR = this.ringLenSR;
     const tapDirectSL = this.tapDirectSL;
-    const tapEcho1SL = this.tapEcho1SL;
-    const tapEcho2SL = this.tapEcho2SL;
     const tapDirectSR = this.tapDirectSR;
-    const tapEcho1SR = this.tapEcho1SR;
-    const tapEcho2SR = this.tapEcho2SR;
+    const tapDiffSL = this.tapDiffSL;
+    const tapDiffSR = this.tapDiffSR;
     let iSL = this.idxSL;
     let iSR = this.idxSR;
 
-    const centerAmtG = this.centerAmt * this.gains.C;
-    const lfeBoostG = this.lfeBoost * this.gains.LFE;
-    const gFL = this.gains.FL;
-    const gFR = this.gains.FR;
-    const gSL = this.gains.SL;
-    const gSR = this.gains.SR;
+    const centerAmt = this.centerAmt;
+    const lfeBoost = this.lfeBoost;
+    const tgtGFL = this.tgtGFL;
+    const tgtGFR = this.tgtGFR;
+    const tgtGC = this.tgtGC;
+    const tgtGLFE = this.tgtGLFE;
+    const tgtGSL = this.tgtGSL;
+    const tgtGSR = this.tgtGSR;
+    let curGFL = this.curGFL;
+    let curGFR = this.curGFR;
+    let curGC = this.curGC;
+    let curGLFE = this.curGLFE;
+    let curGSL = this.curGSL;
+    let curGSR = this.curGSR;
+    const gAlpha = this.gainSmoothAlpha;
+
     const vocalCancel = this.vocalCancel;
     const stereoWidthBoost = this.stereoWidthBoost;
     const frontBeatAirGain = this.frontBeatAirGain;
     const antiPhaseMask = this.antiPhaseMask;
-    const surroundBase = 1.4 * this.surroundGain;
+    const surroundBase = this.surroundGain;
+    const airSurrWeight = this.airSurrWeight;
+    const earlyDiffMix = this.earlyDiffMix;
     const isDirect = this.profile === 'direct-discrete';
-    const lut = POW_072_LUT;
 
     let pcmIdx = pcmStartIdx;
     let byteOffset = fallbackByteOffset;
@@ -1240,8 +1335,6 @@ export class StreamingMatrixUpmix51 {
     for (let k = 0; k < count; k++) {
       const l = leftIn[sOff + k];
       const r = rightIn[sOff + k];
-      // Extract surround side ambience from >150 Hz LR4-filtered front signals so sub-bass stays isolated in LFE
-      const side = (bLAbove[k] - bRAbove[k]) * 0.5;
 
       const lLow = bLLow[k];
       const lVocal = bLVoc[k];
@@ -1277,13 +1370,11 @@ export class StreamingMatrixUpmix51 {
       const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-7);
 
       let vocalCenterCorr = 0;
-      if (vCorrNorm > 0.01 && vMsRatio > 0) {
-        const scaled = (vCorrNorm / 0.36) * POW_072_SCALE;
-        const idx = scaled >= POW_072_N ? POW_072_N : (scaled | 0);
-        const y0 = lut[idx];
-        const powEst = y0 + (lut[idx + 1] - y0) * (scaled - idx);
-        const msFactor = vMsRatio * 2.2;
-        const vEst = powEst * (msFactor < 1 ? msFactor : 1);
+      if (vCorrNorm > 0.06 && vMsRatio > 0.04) {
+        const cNorm = vCorrNorm >= 0.56 ? 1 : (vCorrNorm - 0.06) / 0.5;
+        const powEst = cNorm * Math.sqrt(cNorm);
+        const msNorm = vMsRatio >= 0.48 ? 1 : (vMsRatio - 0.04) / 0.44;
+        const vEst = powEst * msNorm;
         vocalCenterCorr = vEst < 1 ? vEst : 1;
       }
 
@@ -1318,20 +1409,39 @@ export class StreamingMatrixUpmix51 {
       const frontL = frontBeatAirL + frontVocalL;
       const frontR = frontBeatAirR + frontVocalR;
 
-      const balanceL = Math.sqrt(pwrL > 0 ? pwrL / totalPwr : 0);
-      const balanceR = Math.sqrt(pwrR > 0 ? pwrR / totalPwr : 0);
-      let surrSteer: number;
-      if (isDirect) {
-        const s = antiCorr * 1.3 + surrDominance * 0.75 + 0.35;
-        surrSteer = s < 0.65 ? 0.65 : s > 1.2 ? 1.2 : s;
-      } else {
-        const s = antiCorr * 1.35 + surrDominance * 0.8 + 0.55;
-        surrSteer = s < 0.85 ? 0.85 : s > 1.28 ? 1.28 : s;
-      }
+      // Directional mid-cancelled surround extraction (L stays in SL, R stays in SR; zero -side inversion)
+      const domRatioL = vPwrL / vTotalPwr;
+      const domRatioR = vPwrR / vTotalPwr;
+      const balL = Math.sqrt(2 * domRatioL);
+      const balR = Math.sqrt(2 * domRatioR);
+      const clampedBalL = balL > 1.18 ? 1.18 : balL;
+      const clampedBalR = balR > 1.18 ? 1.18 : balR;
+      const asymL = vPwrL >= vPwrR ? 1 : vPwrL / (vPwrR + 1e-7);
+      const asymR = vPwrR >= vPwrL ? 1 : vPwrR / (vPwrL + 1e-7);
+      const panSupL = asymL * Math.sqrt(asymL);
+      const panSupR = asymR * Math.sqrt(asymR);
+
+      const airMidCenter = (lAir + rAir) * 0.5 * vocalCenterCorr;
+      const lDiffSurr = lVocal - extractedCenter + (lAir - airMidCenter) * airSurrWeight;
+      const rDiffSurr = rVocal - extractedCenter + (rAir - airMidCenter) * airSurrWeight;
+
+      const vSideRatio = vPwrS / (vPwrM + vPwrS + 1e-7);
+      const surrSteerRaw = 0.68 + antiCorr * 0.32 + (vSideRatio > 1 ? 1 : vSideRatio) * 0.25;
+      const surrSteer = isDirect
+        ? surrSteerRaw * 0.92 < 0.62
+          ? 0.62
+          : surrSteerRaw * 0.92 > 1.08
+            ? 1.08
+            : surrSteerRaw * 0.92
+        : surrSteerRaw < 0.68
+          ? 0.68
+          : surrSteerRaw > 1.15
+            ? 1.15
+            : surrSteerRaw;
 
       const surrScale = surroundBase * surrSteer;
-      const slRaw = side * balanceL * surrScale;
-      const srRaw = -side * balanceR * surrScale;
+      const slRaw = lDiffSurr * clampedBalL * panSupL * surrScale;
+      const srRaw = rDiffSurr * clampedBalR * panSupR * surrScale;
 
       const slHp = alphaSurHp * (slHpPrevY + slRaw - slHpPrevX);
       slHpPrevX = slRaw;
@@ -1343,46 +1453,43 @@ export class StreamingMatrixUpmix51 {
       srHpPrevY = srHp;
       srLpY = srLpY + alphaSurLp * (srHp - srLpY);
 
-      const apDelayedSL = apBufSL[apIdxSL];
-      const apOutSL = apDelayedSL - apGain * slLpY;
-      apBufSL[apIdxSL] = slLpY + apGain * apOutSL;
-      if (++apIdxSL >= apLenSL) apIdxSL = 0;
-
-      const apDelayedSR = apBufSR[apIdxSR];
-      const apOutSR = apDelayedSR - apGain * srLpY;
-      apBufSR[apIdxSR] = srLpY + apGain * apOutSR;
-      if (++apIdxSR >= apLenSR) apIdxSR = 0;
-
-      ringSL[iSL] = apOutSL;
+      ringSL[iSL] = slLpY;
       let tDirL = iSL - tapDirectSL;
       if (tDirL < 0) tDirL += rLenSL;
-      let tE1L = iSL - tapEcho1SL;
-      if (tE1L < 0) tE1L += rLenSL;
-      let tE2L = iSL - tapEcho2SL;
-      if (tE2L < 0) tE2L += rLenSL;
-      const slEchoRaw = ringSL[tE1L] * 0.36 + ringSL[tE2L] * 0.22;
-      slEchoDampY = slEchoDampY + alphaEchoDamp * (slEchoRaw - slEchoDampY);
-      const surroundOutSL = ringSL[tDirL] * 0.88 + slEchoDampY;
+      let surroundOutSL = ringSL[tDirL];
+      if (earlyDiffMix > 0) {
+        let tDiffL = iSL - tapDiffSL;
+        if (tDiffL < 0) tDiffL += rLenSL;
+        slEchoDampY = slEchoDampY + alphaEchoDamp * (ringSL[tDiffL] - slEchoDampY);
+        surroundOutSL = surroundOutSL * (1 - earlyDiffMix * 0.35) + slEchoDampY * earlyDiffMix;
+      }
       if (++iSL >= rLenSL) iSL = 0;
 
-      ringSR[iSR] = apOutSR;
+      ringSR[iSR] = srLpY;
       let tDirR = iSR - tapDirectSR;
       if (tDirR < 0) tDirR += rLenSR;
-      let tE1R = iSR - tapEcho1SR;
-      if (tE1R < 0) tE1R += rLenSR;
-      let tE2R = iSR - tapEcho2SR;
-      if (tE2R < 0) tE2R += rLenSR;
-      const srEchoRaw = ringSR[tE1R] * 0.36 + ringSR[tE2R] * 0.22;
-      srEchoDampY = srEchoDampY + alphaEchoDamp * (srEchoRaw - srEchoDampY);
-      const surroundOutSR = ringSR[tDirR] * 0.88 + srEchoDampY;
+      let surroundOutSR = ringSR[tDirR];
+      if (earlyDiffMix > 0) {
+        let tDiffR = iSR - tapDiffSR;
+        if (tDiffR < 0) tDiffR += rLenSR;
+        srEchoDampY = srEchoDampY + alphaEchoDamp * (ringSR[tDiffR] - srEchoDampY);
+        surroundOutSR = surroundOutSR * (1 - earlyDiffMix * 0.35) + srEchoDampY * earlyDiffMix;
+      }
       if (++iSR >= rLenSR) iSR = 0;
 
-      const o0 = frontL * gFL;
-      const o1 = frontR * gFR;
-      const o2 = extractedCenter * centerAmtG;
-      const o3 = yLfe * lfeBoostG;
-      const o4 = surroundOutSL * gSL;
-      const o5 = surroundOutSR * gSR;
+      curGFL += (tgtGFL - curGFL) * gAlpha;
+      curGFR += (tgtGFR - curGFR) * gAlpha;
+      curGC += (tgtGC - curGC) * gAlpha;
+      curGLFE += (tgtGLFE - curGLFE) * gAlpha;
+      curGSL += (tgtGSL - curGSL) * gAlpha;
+      curGSR += (tgtGSR - curGSR) * gAlpha;
+
+      const o0 = frontL * curGFL;
+      const o1 = frontR * curGFR;
+      const o2 = extractedCenter * (centerAmt * curGC);
+      const o3 = yLfe * (lfeBoost * curGLFE);
+      const o4 = surroundOutSL * curGSL;
+      const o5 = surroundOutSR * curGSR;
 
       let fade = 1.0;
       const fGlobal = chunkFrameBase + k;
@@ -1426,6 +1533,13 @@ export class StreamingMatrixUpmix51 {
       }
     }
 
+    this.curGFL = curGFL;
+    this.curGFR = curGFR;
+    this.curGC = curGC;
+    this.curGLFE = curGLFE;
+    this.curGSL = curGSL;
+    this.curGSR = curGSR;
+
     this.pwrL = pwrL;
     this.pwrR = pwrR;
     this.pwrCross = pwrCross;
@@ -1444,8 +1558,6 @@ export class StreamingMatrixUpmix51 {
     this.slEchoDampY = slEchoDampY;
     this.srEchoDampY = srEchoDampY;
 
-    this.apIdxSL = apIdxSL;
-    this.apIdxSR = apIdxSR;
     this.idxSL = iSL;
     this.idxSR = iSR;
   }
@@ -1461,13 +1573,12 @@ export class StreamingMatrixUpmix51 {
     lfeOut: Float32Array,
     slOut: Float32Array,
     srOut: Float32Array,
+    writeOffset = sOff,
   ): void {
     const bLLow = this.bufLLow;
-    const bLAbove = this.bufLAbove;
     const bLVoc = this.bufLVocal;
     const bLAir = this.bufLAir;
     const bRLow = this.bufRLow;
-    const bRAbove = this.bufRAbove;
     const bRVoc = this.bufRVocal;
     const bRAir = this.bufRAir;
     const bLfe = this.bufLfe;
@@ -1495,46 +1606,45 @@ export class StreamingMatrixUpmix51 {
     let slEchoDampY = this.slEchoDampY;
     let srEchoDampY = this.srEchoDampY;
 
-    const apBufSL = this.apBufSL;
-    const apBufSR = this.apBufSR;
-    const apLenSL = this.apLenSL;
-    const apLenSR = this.apLenSR;
-    const apGain = this.apGain;
-    let apIdxSL = this.apIdxSL;
-    let apIdxSR = this.apIdxSR;
-
     const ringSL = this.ringSL;
     const ringSR = this.ringSR;
     const rLenSL = this.ringLenSL;
     const rLenSR = this.ringLenSR;
     const tapDirectSL = this.tapDirectSL;
-    const tapEcho1SL = this.tapEcho1SL;
-    const tapEcho2SL = this.tapEcho2SL;
     const tapDirectSR = this.tapDirectSR;
-    const tapEcho1SR = this.tapEcho1SR;
-    const tapEcho2SR = this.tapEcho2SR;
+    const tapDiffSL = this.tapDiffSL;
+    const tapDiffSR = this.tapDiffSR;
     let iSL = this.idxSL;
     let iSR = this.idxSR;
 
-    const centerAmtG = this.centerAmt * this.gains.C;
-    const lfeBoostG = this.lfeBoost * this.gains.LFE;
-    const gFL = this.gains.FL;
-    const gFR = this.gains.FR;
-    const gSL = this.gains.SL;
-    const gSR = this.gains.SR;
+    const centerAmt = this.centerAmt;
+    const lfeBoost = this.lfeBoost;
+    const tgtGFL = this.tgtGFL;
+    const tgtGFR = this.tgtGFR;
+    const tgtGC = this.tgtGC;
+    const tgtGLFE = this.tgtGLFE;
+    const tgtGSL = this.tgtGSL;
+    const tgtGSR = this.tgtGSR;
+    let curGFL = this.curGFL;
+    let curGFR = this.curGFR;
+    let curGC = this.curGC;
+    let curGLFE = this.curGLFE;
+    let curGSL = this.curGSL;
+    let curGSR = this.curGSR;
+    const gAlpha = this.gainSmoothAlpha;
+
     const vocalCancel = this.vocalCancel;
     const stereoWidthBoost = this.stereoWidthBoost;
     const frontBeatAirGain = this.frontBeatAirGain;
     const antiPhaseMask = this.antiPhaseMask;
-    const surroundBase = 1.4 * this.surroundGain;
+    const surroundBase = this.surroundGain;
+    const airSurrWeight = this.airSurrWeight;
+    const earlyDiffMix = this.earlyDiffMix;
     const isDirect = this.profile === 'direct-discrete';
-    const lut = POW_072_LUT;
 
     for (let k = 0; k < count; k++) {
       const l = leftIn[sOff + k];
       const r = rightIn[sOff + k];
-      // Extract surround side ambience from >150 Hz LR4-filtered front signals so sub-bass stays isolated in LFE
-      const side = (bLAbove[k] - bRAbove[k]) * 0.5;
 
       const lLow = bLLow[k];
       const lVocal = bLVoc[k];
@@ -1570,13 +1680,11 @@ export class StreamingMatrixUpmix51 {
       const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-7);
 
       let vocalCenterCorr = 0;
-      if (vCorrNorm > 0.01 && vMsRatio > 0) {
-        const scaled = (vCorrNorm / 0.36) * POW_072_SCALE;
-        const idx = scaled >= POW_072_N ? POW_072_N : (scaled | 0);
-        const y0 = lut[idx];
-        const powEst = y0 + (lut[idx + 1] - y0) * (scaled - idx);
-        const msFactor = vMsRatio * 2.2;
-        const vEst = powEst * (msFactor < 1 ? msFactor : 1);
+      if (vCorrNorm > 0.06 && vMsRatio > 0.04) {
+        const cNorm = vCorrNorm >= 0.56 ? 1 : (vCorrNorm - 0.06) / 0.5;
+        const powEst = cNorm * Math.sqrt(cNorm);
+        const msNorm = vMsRatio >= 0.48 ? 1 : (vMsRatio - 0.04) / 0.44;
+        const vEst = powEst * msNorm;
         vocalCenterCorr = vEst < 1 ? vEst : 1;
       }
 
@@ -1611,20 +1719,38 @@ export class StreamingMatrixUpmix51 {
       const frontL = frontBeatAirL + frontVocalL;
       const frontR = frontBeatAirR + frontVocalR;
 
-      const balanceL = Math.sqrt(pwrL > 0 ? pwrL / totalPwr : 0);
-      const balanceR = Math.sqrt(pwrR > 0 ? pwrR / totalPwr : 0);
-      let surrSteer: number;
-      if (isDirect) {
-        const s = antiCorr * 1.3 + surrDominance * 0.75 + 0.35;
-        surrSteer = s < 0.65 ? 0.65 : s > 1.2 ? 1.2 : s;
-      } else {
-        const s = antiCorr * 1.35 + surrDominance * 0.8 + 0.55;
-        surrSteer = s < 0.85 ? 0.85 : s > 1.28 ? 1.28 : s;
-      }
+      const domRatioL = vPwrL / vTotalPwr;
+      const domRatioR = vPwrR / vTotalPwr;
+      const balL = Math.sqrt(2 * domRatioL);
+      const balR = Math.sqrt(2 * domRatioR);
+      const clampedBalL = balL > 1.18 ? 1.18 : balL;
+      const clampedBalR = balR > 1.18 ? 1.18 : balR;
+      const asymL = vPwrL >= vPwrR ? 1 : vPwrL / (vPwrR + 1e-7);
+      const asymR = vPwrR >= vPwrL ? 1 : vPwrR / (vPwrL + 1e-7);
+      const panSupL = asymL * Math.sqrt(asymL);
+      const panSupR = asymR * Math.sqrt(asymR);
+
+      const airMidCenter = (lAir + rAir) * 0.5 * vocalCenterCorr;
+      const lDiffSurr = lVocal - extractedCenter + (lAir - airMidCenter) * airSurrWeight;
+      const rDiffSurr = rVocal - extractedCenter + (rAir - airMidCenter) * airSurrWeight;
+
+      const vSideRatio = vPwrS / (vPwrM + vPwrS + 1e-7);
+      const surrSteerRaw = 0.68 + antiCorr * 0.32 + (vSideRatio > 1 ? 1 : vSideRatio) * 0.25;
+      const surrSteer = isDirect
+        ? surrSteerRaw * 0.92 < 0.62
+          ? 0.62
+          : surrSteerRaw * 0.92 > 1.08
+            ? 1.08
+            : surrSteerRaw * 0.92
+        : surrSteerRaw < 0.68
+          ? 0.68
+          : surrSteerRaw > 1.15
+            ? 1.15
+            : surrSteerRaw;
 
       const surrScale = surroundBase * surrSteer;
-      const slRaw = side * balanceL * surrScale;
-      const srRaw = -side * balanceR * surrScale;
+      const slRaw = lDiffSurr * clampedBalL * panSupL * surrScale;
+      const srRaw = rDiffSurr * clampedBalR * panSupR * surrScale;
 
       const slHp = alphaSurHp * (slHpPrevY + slRaw - slHpPrevX);
       slHpPrevX = slRaw;
@@ -1636,48 +1762,45 @@ export class StreamingMatrixUpmix51 {
       srHpPrevY = srHp;
       srLpY = srLpY + alphaSurLp * (srHp - srLpY);
 
-      const apDelayedSL = apBufSL[apIdxSL];
-      const apOutSL = apDelayedSL - apGain * slLpY;
-      apBufSL[apIdxSL] = slLpY + apGain * apOutSL;
-      if (++apIdxSL >= apLenSL) apIdxSL = 0;
-
-      const apDelayedSR = apBufSR[apIdxSR];
-      const apOutSR = apDelayedSR - apGain * srLpY;
-      apBufSR[apIdxSR] = srLpY + apGain * apOutSR;
-      if (++apIdxSR >= apLenSR) apIdxSR = 0;
-
-      ringSL[iSL] = apOutSL;
+      ringSL[iSL] = slLpY;
       let tDirL = iSL - tapDirectSL;
       if (tDirL < 0) tDirL += rLenSL;
-      let tE1L = iSL - tapEcho1SL;
-      if (tE1L < 0) tE1L += rLenSL;
-      let tE2L = iSL - tapEcho2SL;
-      if (tE2L < 0) tE2L += rLenSL;
-      const slEchoRaw = ringSL[tE1L] * 0.36 + ringSL[tE2L] * 0.22;
-      slEchoDampY = slEchoDampY + alphaEchoDamp * (slEchoRaw - slEchoDampY);
-      const surroundOutSL = ringSL[tDirL] * 0.88 + slEchoDampY;
+      let surroundOutSL = ringSL[tDirL];
+      if (earlyDiffMix > 0) {
+        let tDiffL = iSL - tapDiffSL;
+        if (tDiffL < 0) tDiffL += rLenSL;
+        slEchoDampY = slEchoDampY + alphaEchoDamp * (ringSL[tDiffL] - slEchoDampY);
+        surroundOutSL = surroundOutSL * (1 - earlyDiffMix * 0.35) + slEchoDampY * earlyDiffMix;
+      }
       if (++iSL >= rLenSL) iSL = 0;
 
-      ringSR[iSR] = apOutSR;
+      ringSR[iSR] = srLpY;
       let tDirR = iSR - tapDirectSR;
       if (tDirR < 0) tDirR += rLenSR;
-      let tE1R = iSR - tapEcho1SR;
-      if (tE1R < 0) tE1R += rLenSR;
-      let tE2R = iSR - tapEcho2SR;
-      if (tE2R < 0) tE2R += rLenSR;
-      const srEchoRaw = ringSR[tE1R] * 0.36 + ringSR[tE2R] * 0.22;
-      srEchoDampY = srEchoDampY + alphaEchoDamp * (srEchoRaw - srEchoDampY);
-      const surroundOutSR = ringSR[tDirR] * 0.88 + srEchoDampY;
+      let surroundOutSR = ringSR[tDirR];
+      if (earlyDiffMix > 0) {
+        let tDiffR = iSR - tapDiffSR;
+        if (tDiffR < 0) tDiffR += rLenSR;
+        srEchoDampY = srEchoDampY + alphaEchoDamp * (ringSR[tDiffR] - srEchoDampY);
+        surroundOutSR = surroundOutSR * (1 - earlyDiffMix * 0.35) + srEchoDampY * earlyDiffMix;
+      }
       if (++iSR >= rLenSR) iSR = 0;
 
-      const o0 = frontL * gFL;
-      const o1 = frontR * gFR;
-      const o2 = extractedCenter * centerAmtG;
-      const o3 = yLfe * lfeBoostG;
-      const o4 = surroundOutSL * gSL;
-      const o5 = surroundOutSR * gSR;
+      curGFL += (tgtGFL - curGFL) * gAlpha;
+      curGFR += (tgtGFR - curGFR) * gAlpha;
+      curGC += (tgtGC - curGC) * gAlpha;
+      curGLFE += (tgtGLFE - curGLFE) * gAlpha;
+      curGSL += (tgtGSL - curGSL) * gAlpha;
+      curGSR += (tgtGSR - curGSR) * gAlpha;
 
-      const outIdx = sOff + k;
+      const o0 = frontL * curGFL;
+      const o1 = frontR * curGFR;
+      const o2 = extractedCenter * (centerAmt * curGC);
+      const o3 = yLfe * (lfeBoost * curGLFE);
+      const o4 = surroundOutSL * curGSL;
+      const o5 = surroundOutSR * curGSR;
+
+      const outIdx = writeOffset + k;
       flOut[outIdx] = o0 > -0.88 && o0 < 0.88 ? o0 : Math.tanh(o0 / 0.95) * 0.95;
       frOut[outIdx] = o1 > -0.88 && o1 < 0.88 ? o1 : Math.tanh(o1 / 0.95) * 0.95;
       cOut[outIdx] = o2 > -0.88 && o2 < 0.88 ? o2 : Math.tanh(o2 / 0.95) * 0.95;
@@ -1685,6 +1808,13 @@ export class StreamingMatrixUpmix51 {
       slOut[outIdx] = o4 > -0.88 && o4 < 0.88 ? o4 : Math.tanh(o4 / 0.95) * 0.95;
       srOut[outIdx] = o5 > -0.88 && o5 < 0.88 ? o5 : Math.tanh(o5 / 0.95) * 0.95;
     }
+
+    this.curGFL = curGFL;
+    this.curGFR = curGFR;
+    this.curGC = curGC;
+    this.curGLFE = curGLFE;
+    this.curGSL = curGSL;
+    this.curGSR = curGSR;
 
     this.pwrL = pwrL;
     this.pwrR = pwrR;
@@ -1704,10 +1834,34 @@ export class StreamingMatrixUpmix51 {
     this.slEchoDampY = slEchoDampY;
     this.srEchoDampY = srEchoDampY;
 
-    this.apIdxSL = apIdxSL;
-    this.apIdxSR = apIdxSR;
     this.idxSL = iSL;
     this.idxSR = iSR;
+  }
+
+  /**
+   * Real-time AudioWorklet entry point: renders stereo input into 6 discrete 5.1 output buffers
+   * AND ITU-R BS.775 stereo downmix buffers cleanly in one pass with zero allocations.
+   */
+  processStereoBlockToSixAndDownmix(
+    leftIn: Float32Array,
+    rightIn: Float32Array,
+    flOut: Float32Array,
+    frOut: Float32Array,
+    cOut: Float32Array,
+    lfeOut: Float32Array,
+    slOut: Float32Array,
+    srOut: Float32Array,
+    stereoOutL: Float32Array,
+    stereoOutR: Float32Array,
+    frameCount = leftIn.length,
+  ): void {
+    const n = Math.min(frameCount, leftIn.length, rightIn.length, flOut.length);
+    for (let pos = 0; pos < n; pos += BLOCK_FRAMES) {
+      const count = Math.min(BLOCK_FRAMES, n - pos);
+      this.filterSubBlock(leftIn, rightIn, pos, count);
+      this.mixSubBlockFloat(leftIn, rightIn, pos, count, flOut, frOut, cOut, lfeOut, slOut, srOut, pos);
+      downmixSixChannelsToStereo(flOut, frOut, cOut, lfeOut, slOut, srOut, stereoOutL, stereoOutR, count, pos);
+    }
   }
 
   processToFloatArrays(
@@ -1725,7 +1879,7 @@ export class StreamingMatrixUpmix51 {
     for (let pos = start; pos < end; pos += BLOCK_FRAMES) {
       const count = Math.min(BLOCK_FRAMES, end - pos);
       this.filterSubBlock(leftIn, rightIn, pos, count);
-      this.mixSubBlockFloat(leftIn, rightIn, pos, count, fl, fr, c, lfe, sl, sr);
+      this.mixSubBlockFloat(leftIn, rightIn, pos, count, fl, fr, c, lfe, sl, sr, pos);
     }
   }
 
