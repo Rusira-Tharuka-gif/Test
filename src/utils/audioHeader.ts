@@ -206,7 +206,7 @@ export function computeAdaptiveChunkDurationSec(
   return 20;
 }
 
-const FAST_INPUT_SEEK_FORMATS = new Set(['wav', 'flac', 'm4a', 'mp4', 'mov', 'm4v', 'aiff']);
+const FAST_INPUT_SEEK_FORMATS = new Set(['wav', 'flac', 'aiff']);
 
 export function isFastInputSeekFormat(ext: string): boolean {
   return FAST_INPUT_SEEK_FORMATS.has(ext.toLowerCase());

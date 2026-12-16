@@ -1,6 +1,7 @@
 import type { ChannelId, UpmixProfile } from '../utils/audioTypes';
 import {
   downmixSixChannelsToStereo,
+  softLimit95,
   StreamingMatrixUpmix51,
 } from '../utils/channelMath';
 
@@ -34,11 +35,6 @@ interface WorkletResetMessage {
 type WorkletMessage = WorkletConfigMessage | WorkletResetMessage;
 
 const ZERO_SILENCE_BLOCK = new Float32Array(256);
-
-function softLimit95(x: number): number {
-  if (x > -0.88 && x < 0.88) return x;
-  return Math.tanh(x / 0.95) * 0.95;
-}
 
 class SurroundXMatrix51Processor extends AudioWorkletProcessor {
   private upmix: StreamingMatrixUpmix51;

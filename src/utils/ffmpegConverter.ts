@@ -492,9 +492,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
   let fallbackRawName = '';
   let runId = '';
   let outExt = '';
-  const flacSegmentFiles: string[] = [];
+  const procSegmentFiles: string[] = [];
   const tempDecodeSegmentFiles: string[] = [];
-  let flacListFile = '';
+  let concatListFile = '';
   let virtualOutputName = '';
   let chunkDecWav = '';
   let chunkSegIn = '';
@@ -606,6 +606,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     let totalRawPcmBytes = 0;
     let encodedBlockCount = 0;
 
+    let useSeamlessConcat = false;
+    let seamlessExpectedBlocks = 1;
+
     const encodeProcessedBlock = async (
       processedBytes: Uint8Array,
       blockIndex: number,
@@ -621,6 +624,46 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       if (!ffmpeg) {
         ffmpeg = await raceWithAbort(getLoadedFfmpeg(), signal);
         attachFfmpegListeners(ffmpeg);
+      }
+
+      if (useSeamlessConcat) {
+        await ffmpeg.writeFile(chunkSegIn, processedBytes, { signal });
+        const segFlacName = `proc_${runId}_${String(blockIndex).padStart(3, '0')}.flac`;
+        const compLevel = exportFormat === 'flac' && seamlessExpectedBlocks === 1
+          ? '1'
+          : seamlessExpectedBlocks > 8
+            ? '1'
+            : '0';
+        const encExit = await ffmpeg.exec(
+          [
+            '-y',
+            '-nostats',
+            '-loglevel',
+            'error',
+            '-i',
+            chunkSegIn,
+            '-vn',
+            '-c:a',
+            'flac',
+            '-compression_level',
+            compLevel,
+            '-ar',
+            String(TARGET_SAMPLE_RATE),
+            '-ac',
+            is8dMode ? '2' : '6',
+            segFlacName,
+          ],
+          -1,
+          { signal },
+        );
+        await ffmpeg.deleteFile(chunkSegIn).catch(() => undefined);
+
+        if (encExit !== 0) {
+          throw new Error(`FFmpeg lossless segment encoder returned exit code (${encExit}).`);
+        }
+        procSegmentFiles.push(segFlacName);
+        encodedBlockCount++;
+        return;
       }
 
       if (is8dMode) {
@@ -640,10 +683,6 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
             '320k',
             '-compression_level',
             '5',
-            '-write_xing',
-            '0',
-            '-id3v2_version',
-            '0',
             '-ar',
             String(TARGET_SAMPLE_RATE),
             '-ac',
@@ -670,27 +709,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         return;
       }
 
-      if (exportFormat === 'flac') {
-        await ffmpeg.writeFile(chunkSegIn, processedBytes, { signal });
-        const flacSegName = `flac_${runId}_${blockIndex}.flac`;
-        const encArgs = [
-          '-nostats',
-          '-loglevel',
-          'error',
-          ...buildFfmpegArgsForFormat(chunkSegIn, flacSegName, 'flac', { bitrateKbps }),
-        ];
-        const encExit = await ffmpeg.exec(encArgs, -1, { signal });
-        await ffmpeg.deleteFile(chunkSegIn).catch(() => undefined);
-
-        if (encExit !== 0) {
-          throw new Error(`FFmpeg FLAC segment encoder returned exit code (${encExit}).`);
-        }
-        flacSegmentFiles.push(flacSegName);
-        encodedBlockCount++;
-        return;
-      }
-
-      // 5.1 AC3 / DTS bounded chunk encoding
+      // Single-block 5.1 AC3 / DTS direct encode
       await ffmpeg.writeFile(chunkSegIn, processedBytes, { signal });
       const encArgs = [
         '-nostats',
@@ -767,6 +786,8 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
 
       chunkSegIn = `seg_in_${runId}.wav`;
       chunkSegOut = `seg_out_${runId}.${is8dMode ? 'mp3' : outExt}`;
+      seamlessExpectedBlocks = totalChunks;
+      useSeamlessConcat = !is8dWavDirect && (exportFormat === 'flac' || totalChunks > 1);
 
       const startFastChunkDsp = (chunkIdx: number) => {
         const startFrame = chunkIdx * chunkFrames;
@@ -782,7 +803,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         );
       };
 
-      const progressSpan = exportFormat === 'flac' ? 66 : 74;
+      const progressSpan = useSeamlessConcat ? 64 : 74;
       let emaBlockMs = 0;
       let pendingDspPromise: Promise<{ outBuffer: ArrayBuffer; byteLength: number }> | null =
         startFastChunkDsp(0);
@@ -806,9 +827,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         const blockElapsed = performance.now() - blockStart;
         emaBlockMs = emaBlockMs === 0 ? blockElapsed : emaBlockMs * 0.65 + blockElapsed * 0.35;
         const remainingBlocks = totalChunks - (i + 1);
-        const flacTailMs = exportFormat === 'flac' ? 1200 : 0;
+        const tailMs = useSeamlessConcat ? 1400 : 0;
         const estRemainingMs =
-          remainingBlocks > 0 ? Math.max(500, Math.round(emaBlockMs * remainingBlocks + flacTailMs)) : 0;
+          remainingBlocks > 0 ? Math.max(500, Math.round(emaBlockMs * remainingBlocks + tailMs)) : tailMs;
 
         emitProgress(20 + ((i + 1) / totalChunks) * progressSpan, estRemainingMs);
         await yieldToEventLoop();
@@ -1026,7 +1047,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         }
         emitProgress(35);
 
-        const progressSpan = exportFormat === 'flac' ? 53 : 60;
+        seamlessExpectedBlocks = segFiles.length;
+        useSeamlessConcat = !is8dWavDirect && (exportFormat === 'flac' || segFiles.length > 1);
+        const progressSpan = useSeamlessConcat ? 50 : 60;
         let emaStepMs = 0;
         let prevProcessedBytes: Uint8Array | null = null;
         let prevIdx = -1;
@@ -1141,7 +1164,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           onPhaseChange?.('encoding-output');
         }
 
-        const progressSpan = exportFormat === 'flac' ? 68 : 78;
+        seamlessExpectedBlocks = windows.length;
+        useSeamlessConcat = !is8dWavDirect && (exportFormat === 'flac' || windows.length > 1);
+        const progressSpan = useSeamlessConcat ? 68 : 78;
         let emaStepMs = 0;
         let prevProcessedBytes: Uint8Array | null = null;
         let prevIdx = -1;
@@ -1236,40 +1261,83 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
 
     onPhaseChange?.('encoding-output');
 
-    if (exportFormat === 'flac') {
+    if (useSeamlessConcat) {
       if (!ffmpeg) {
         ffmpeg = await raceWithAbort(getLoadedFfmpeg(), signal);
         attachFfmpegListeners(ffmpeg);
       }
-      if (flacSegmentFiles.length === 0) {
-        throw new Error('FFmpeg finished without writing any FLAC audio blocks.');
+      if (procSegmentFiles.length === 0) {
+        throw new Error(`FFmpeg finished without writing any ${exportFormat.toUpperCase()} audio blocks.`);
       }
-      if (flacSegmentFiles.length === 1) {
-        const singleBytes = await ffmpeg.readFile(flacSegmentFiles[0], 'binary', { signal });
-        await ffmpeg.deleteFile(flacSegmentFiles[0]).catch(() => undefined);
+
+      if (exportFormat === 'flac' && procSegmentFiles.length === 1) {
+        const singleBytes = await ffmpeg.readFile(procSegmentFiles[0], 'binary', { signal });
+        await ffmpeg.deleteFile(procSegmentFiles[0]).catch(() => undefined);
         if (!(singleBytes instanceof Uint8Array) || singleBytes.byteLength === 0) {
           throw new Error('FFmpeg produced an empty FLAC stream.');
         }
         outputBlobParts.push(singleBytes);
         outputByteSize = singleBytes.byteLength;
       } else {
-        flacListFile = `flist_${runId}.txt`;
-        virtualOutputName = `output_${runId}.flac`;
-        const concatManifest = flacSegmentFiles.map((f) => `file '${f}'`).join('\n');
-        await ffmpeg.writeFile(flacListFile, new TextEncoder().encode(concatManifest), { signal });
+        const finalExt = is8dMode ? 'mp3' : outExt;
+        virtualOutputName = `output_${runId}.${finalExt}`;
 
-        const concatExit = await ffmpeg.exec(
-          [
-            '-y',
-            '-nostats',
-            '-loglevel',
-            'error',
-            '-f',
-            'concat',
-            '-safe',
-            '0',
-            '-i',
-            flacListFile,
+        let inputArgs: string[];
+        if (procSegmentFiles.length === 1) {
+          inputArgs = ['-i', procSegmentFiles[0]];
+        } else {
+          concatListFile = `plist_${runId}.txt`;
+          const concatManifest = procSegmentFiles.map((f) => `file '${f}'`).join('\n');
+          await ffmpeg.writeFile(concatListFile, new TextEncoder().encode(concatManifest), { signal });
+          inputArgs = ['-f', 'concat', '-safe', '0', '-i', concatListFile];
+        }
+
+        let codecArgs: string[];
+        if (is8dMode) {
+          codecArgs = [
+            '-vn',
+            '-c:a',
+            'libmp3lame',
+            '-b:a',
+            '320k',
+            '-compression_level',
+            '5',
+            '-ar',
+            String(TARGET_SAMPLE_RATE),
+            '-ac',
+            '2',
+          ];
+        } else if (exportFormat === 'ac3') {
+          codecArgs = [
+            '-vn',
+            '-c:a',
+            'ac3',
+            '-b:a',
+            `${bitrateKbps}k`,
+            '-ar',
+            String(TARGET_SAMPLE_RATE),
+            '-ac',
+            '6',
+          ];
+        } else if (exportFormat === 'dts') {
+          codecArgs = [
+            '-vn',
+            '-af',
+            'aformat=channel_layouts=5.1(side)',
+            '-c:a',
+            'dca',
+            '-strict',
+            '-2',
+            '-b:a',
+            '768k',
+            '-ar',
+            String(TARGET_SAMPLE_RATE),
+            '-ac',
+            '6',
+          ];
+        } else {
+          codecArgs = [
+            '-vn',
             '-c:a',
             'flac',
             '-compression_level',
@@ -1278,28 +1346,63 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
             String(TARGET_SAMPLE_RATE),
             '-ac',
             '6',
-            virtualOutputName,
-          ],
-          -1,
-          { signal },
-        );
+          ];
+        }
 
-        for (const f of flacSegmentFiles) {
+        const concatArgs = [
+          '-y',
+          '-nostats',
+          '-loglevel',
+          'error',
+          ...inputArgs,
+          ...codecArgs,
+          virtualOutputName,
+        ];
+        const baseConcatPct = Math.max(highestProgress, 84);
+        const targetDurSec = Math.max(1, durationSec > 0 ? durationSec : 60);
+        const concatStart = performance.now();
+        const concatProgressListener = ({ progress, time }: { progress?: number; time?: number }) => {
+          let frac = 0;
+          if (typeof time === 'number' && Number.isFinite(time) && time > 0) {
+            frac = Math.min(1, time / 1_000_000 / targetDurSec);
+          } else if (typeof progress === 'number' && Number.isFinite(progress) && progress > 0 && progress <= 1) {
+            frac = progress;
+          }
+          if (frac > 0.02) {
+            const elapsedConcat = performance.now() - concatStart;
+            const estRemMs = Math.max(250, Math.round((elapsedConcat / frac) * (1 - frac)));
+            emitProgress(baseConcatPct + frac * (96 - baseConcatPct), estRemMs);
+          }
+        };
+        ffmpeg.on('progress', concatProgressListener);
+        let concatExit = 0;
+        try {
+          concatExit = await ffmpeg.exec(concatArgs, -1, { signal });
+        } finally {
+          ffmpeg.off('progress', concatProgressListener);
+        }
+
+        for (const f of procSegmentFiles) {
           await ffmpeg.deleteFile(f).catch(() => undefined);
         }
-        await ffmpeg.deleteFile(flacListFile).catch(() => undefined);
+        if (concatListFile) {
+          await ffmpeg.deleteFile(concatListFile).catch(() => undefined);
+        }
 
         if (concatExit !== 0) {
-          throw new Error(`FFmpeg FLAC assembly failed (exit ${concatExit}).`);
+          throw new Error(`FFmpeg continuous ${exportFormat.toUpperCase()} assembly failed (exit ${concatExit}).`);
         }
 
-        const mergedFlac = await ffmpeg.readFile(virtualOutputName, 'binary', { signal });
+        const mergedOut = await ffmpeg.readFile(virtualOutputName, 'binary', { signal });
         await ffmpeg.deleteFile(virtualOutputName).catch(() => undefined);
-        if (!(mergedFlac instanceof Uint8Array) || mergedFlac.byteLength === 0) {
-          throw new Error('FFmpeg produced an empty assembled FLAC file.');
+        if (!(mergedOut instanceof Uint8Array) || mergedOut.byteLength === 0) {
+          throw new Error(`FFmpeg produced an empty assembled ${exportFormat.toUpperCase()} file.`);
         }
-        outputBlobParts.push(mergedFlac);
-        outputByteSize = mergedFlac.byteLength;
+        if (exportFormat === 'ac3' && !isValidAc3Bitstream(mergedOut)) {
+          throw new Error('Output stream failed Dolby Digital AC3 syncword verification.');
+        }
+        outputBlobParts.push(mergedOut);
+        outputByteSize = mergedOut.byteLength;
       }
     }
 
@@ -1378,9 +1481,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         chunkDecWav,
         chunkSegIn,
         chunkSegOut,
-        flacListFile,
+        concatListFile,
         virtualOutputName,
-        ...flacSegmentFiles,
+        ...procSegmentFiles,
         ...tempDecodeSegmentFiles,
       ]) {
         if (fname) {

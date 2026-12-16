@@ -620,7 +620,11 @@ export class StageAudioPlayer {
       const limiterCurve = new Float32Array(curveLen);
       for (let i = 0; i < curveLen; i++) {
         const x = (i / (curveLen - 1)) * 2 - 1;
-        limiterCurve[i] = Math.abs(x) <= 0.88 ? x : Math.tanh(x / 0.95) * 0.95;
+        const absX = Math.abs(x);
+        limiterCurve[i] =
+          absX <= 0.78
+            ? x
+            : Math.sign(x) * (0.78 + 0.16 * Math.tanh((absX - 0.78) / 0.16));
       }
       const shaper = ctx.createWaveShaper();
       shaper.curve = limiterCurve;
@@ -739,7 +743,7 @@ export class StageAudioPlayer {
 
     if (this.exportFormat === '8d-spatial') {
       const orbitSum = ctx.createGain();
-      orbitSum.gain.value = 0.72;
+      orbitSum.gain.value = 0.48;
 
       const pinnaFilter = ctx.createBiquadFilter();
       pinnaFilter.type = 'lowpass';
@@ -800,18 +804,20 @@ export class StageAudioPlayer {
         routeBusOutputs();
       } else {
         const subGain = ctx.createGain();
-        subGain.gain.value = 0.38;
+        subGain.gain.value = 0.28;
         lowAnalyser.connect(subGain);
         subGain.connect(masterSum);
         binauralMerge.connect(masterSum);
 
+        const hallMerger = ctx.createChannelMerger(2);
         pinnaFilter.connect(hallDamp);
         hallDamp.connect(hallDelayL);
         hallDamp.connect(hallDelayR);
-        hallDelayL.connect(hallGain);
-        hallDelayR.connect(hallGain);
+        hallDelayL.connect(hallMerger, 0, 0);
+        hallDelayR.connect(hallMerger, 0, 1);
+        hallMerger.connect(hallGain);
         hallGain.connect(masterSum);
-        cleanupNodes.push(subGain);
+        cleanupNodes.push(subGain, hallMerger);
       }
 
       this.binauralPanNode = stereoPanner;
@@ -1252,7 +1258,7 @@ export class StageAudioPlayer {
           const pan = Math.sin(azimuthRad);
           const depth = Math.cos(azimuthRad);
 
-          this.binauralPanNode.pan.setTargetAtTime(pan * 0.94, now, 0.015);
+          this.binauralPanNode.pan.setTargetAtTime(pan * 0.80, now, 0.015);
           const cutoff = 3800 + 11700 * ((depth + 1) * 0.5);
           this.binauralPinnaFilter.frequency.setTargetAtTime(cutoff, now, 0.02);
           this.binauralDelayL.delayTime.setTargetAtTime(0.001 + Math.max(0, pan) * 0.00062, now, 0.015);

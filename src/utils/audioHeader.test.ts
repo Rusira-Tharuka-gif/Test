@@ -102,6 +102,9 @@ test('computeAdaptiveChunkDurationSec picks frame-aligned windows maximizing des
   assert.equal(desktop6chChunk, 40);
 
   assert.equal(isFastInputSeekFormat('flac'), true);
-  assert.equal(isFastInputSeekFormat('mov'), true);
+  assert.equal(isFastInputSeekFormat('wav'), true);
+  assert.equal(isFastInputSeekFormat('aiff'), true);
+  assert.equal(isFastInputSeekFormat('mov'), false);
+  assert.equal(isFastInputSeekFormat('m4a'), false);
   assert.equal(isFastInputSeekFormat('mp3'), false);
 });

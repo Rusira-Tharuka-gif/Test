@@ -32,6 +32,7 @@ import {
   parsePcmWavHeader,
   processStereoTo8dBinaural,
   sanitizeInputExtension,
+  softLimit95,
   Streaming8DBinaural,
   StreamingMatrixUpmix51,
   wrapAzimuth180,
@@ -828,4 +829,75 @@ test('StreamingMatrixUpmix51.processStereoBlockToSixAndDownmix handles dynamic s
   for (let i = 0; i < blockSize; i++) cMutedRms += c[i] * c[i];
   cMutedRms = Math.sqrt(cMutedRms / blockSize);
   assert.ok(cMutedRms < 0.05, `Expected muted C to ramp down cleanly (${cMutedRms})`);
+});
+
+test('softLimit95 is strictly monotonic, C1 continuous without foldback cliff, and bounded <= 0.94', () => {
+  let prev = softLimit95(-2.5);
+  assert.ok(prev >= -0.9401 && prev <= -0.9, `Expected lower bound near -0.94, got ${prev}`);
+  for (let x = -2.49; x <= 2.5001; x += 0.005) {
+    const y = softLimit95(x);
+    assert.ok(y > prev - 1e-12, `Expected strict monotonicity at x=${x}: prev=${prev}, y=${y}`);
+    assert.ok(y - prev < 0.01, `Expected smooth C1 derivative without foldback jump at x=${x}: delta=${y - prev}`);
+    assert.ok(Math.abs(y) <= 0.94, `Expected output strictly <= 0.94, got ${y}`);
+    assert.ok(Math.abs(softLimit95(-x) + y) < 1e-12, `Expected odd symmetry at x=${x}`);
+    prev = y;
+  }
+  assert.equal(softLimit95(0.75), 0.75);
+});
+
+test('hot -0.3 dBFS mastered vocals + bass + stereo mix produce crackle-free Center and 8D outputs', () => {
+  const sr = 48000;
+  const n = sr * 2;
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+  let kickPhase = 0;
+
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    const beatP = (t * 2) % 1;
+    const kickEnv = Math.sin(Math.min(1, beatP * 8) * Math.PI * 0.5) * Math.exp(-beatP * 6);
+    kickPhase += (2 * Math.PI * (52 + 35 * Math.exp(-beatP * 18))) / sr;
+    const kick = Math.sin(kickPhase) * 0.32 * kickEnv;
+    const vocalEnv = 0.4 + 0.6 * Math.sin(2 * Math.PI * 0.8 * t);
+    const vocal = (Math.sin(2 * Math.PI * 300 * t) * 0.65 + Math.sin(2 * Math.PI * 900 * t) * 0.25) * vocalEnv;
+    const side = Math.sin(2 * Math.PI * 1100 * t) * 0.20 * Math.sin(2 * Math.PI * 0.5 * t);
+    left[i] = Math.tanh((kick + vocal + side) * 1.45) * 0.96;
+    right[i] = Math.tanh((kick + vocal - side) * 1.45) * 0.96;
+  }
+
+  const defaultGains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmix = new StreamingMatrixUpmix51(defaultGains, 'cinema-pro', sr);
+  const wav51 = upmix.processRangeToWavBytes(left, right, 0, n, sr, new Float64Array(6), false);
+  const dec51 = decodePcmWavToChannels(wav51);
+
+  for (let ch = 0; ch < 6; ch++) {
+    const arr = dec51.channels[ch];
+    let peak = 0;
+    let d2Spikes = 0;
+    for (let i = 2; i < arr.length; i++) {
+      const a = Math.abs(arr[i]);
+      if (a > peak) peak = a;
+      const d2 = Math.abs(arr[i] - 2 * arr[i - 1] + arr[i - 2]);
+      if (d2 > 0.03) d2Spikes++;
+    }
+    assert.ok(peak <= 0.95, `Expected 5.1 channel ${ch} peak <= 0.95, got ${peak}`);
+    assert.equal(d2Spikes, 0, `Expected zero foldback/envelope crackle spikes in 5.1 channel ${ch}, got ${d2Spikes}`);
+  }
+
+  const bin8d = new Streaming8DBinaural({ sampleRate: sr, orbitPeriodSec: 4 });
+  const outL = new Float32Array(n);
+  const outR = new Float32Array(n);
+  bin8d.processRangeToFloatArrays(left, right, 0, n, outL, outR);
+  for (const [label, arr] of [['8D_L', outL], ['8D_R', outR]] as const) {
+    let peak = 0;
+    let d2Spikes = 0;
+    for (let i = 2; i < arr.length; i++) {
+      const a = Math.abs(arr[i]);
+      if (a > peak) peak = a;
+      const d2 = Math.abs(arr[i] - 2 * arr[i - 1] + arr[i - 2]);
+      if (d2 > 0.03) d2Spikes++;
+    }
+    assert.ok(peak <= 0.95, `Expected ${label} peak <= 0.95, got ${peak}`);
+    assert.equal(d2Spikes, 0, `Expected zero crackle/zipper spikes in ${label}, got ${d2Spikes}`);
+  }
 });
