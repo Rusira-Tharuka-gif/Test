@@ -2,6 +2,7 @@ import type { ChannelId, UpmixProfile } from '../utils/audioTypes';
 import {
   downmixSixChannelsToStereo,
   softLimit95,
+  Streaming51Rotating8D,
   StreamingMatrixUpmix51,
 } from '../utils/channelMath';
 
@@ -26,6 +27,8 @@ interface WorkletConfigMessage {
   gains: Record<ChannelId, number>;
   profile: UpmixProfile;
   isDiscrete6Ch: boolean;
+  mode?: '5.1' | '5.1-8d';
+  orbitPeriodSec?: number;
 }
 
 interface WorkletResetMessage {
@@ -38,6 +41,9 @@ const ZERO_SILENCE_BLOCK = new Float32Array(256);
 
 class SurroundXMatrix51Processor extends AudioWorkletProcessor {
   private upmix: StreamingMatrixUpmix51;
+  private rotating8d: Streaming51Rotating8D;
+  private mode: '5.1' | '5.1-8d' = '5.1';
+  private orbitPeriodSec = 8.0;
   private isDiscrete6Ch = false;
   private profile: UpmixProfile = 'cinema-pro';
   private tgtGains: Record<ChannelId, number> = {
@@ -77,11 +83,17 @@ class SurroundXMatrix51Processor extends AudioWorkletProcessor {
         : 48000;
 
     this.profile = initProfile;
+    this.mode = opts.mode === '5.1-8d' ? '5.1-8d' : '5.1';
+    this.orbitPeriodSec =
+      typeof opts.orbitPeriodSec === 'number' && Number.isFinite(opts.orbitPeriodSec)
+        ? Math.max(2.0, opts.orbitPeriodSec)
+        : 8.0;
     this.isDiscrete6Ch = Boolean(opts.isDiscrete6Ch);
     this.tgtGains = { ...initGains };
     this.curGains = { ...initGains };
     this.gainAlpha = 1 - Math.exp(-1 / (sr * 0.015));
     this.upmix = new StreamingMatrixUpmix51(initGains, initProfile, sr);
+    this.rotating8d = new Streaming51Rotating8D(initGains, this.orbitPeriodSec, sr);
 
     this.port.onmessage = (event: MessageEvent<WorkletMessage>) => {
       const data = event.data;
@@ -90,9 +102,17 @@ class SurroundXMatrix51Processor extends AudioWorkletProcessor {
         this.tgtGains = { ...data.gains };
         this.profile = data.profile;
         this.isDiscrete6Ch = data.isDiscrete6Ch;
+        if (data.mode) {
+          this.mode = data.mode;
+        }
+        if (typeof data.orbitPeriodSec === 'number' && Number.isFinite(data.orbitPeriodSec)) {
+          this.orbitPeriodSec = Math.max(2.0, data.orbitPeriodSec);
+        }
         this.upmix.setMixConfig(data.gains, data.profile);
+        this.rotating8d.setMixConfig(data.gains, this.orbitPeriodSec);
       } else if (data.type === 'reset') {
         this.upmix = new StreamingMatrixUpmix51(this.tgtGains, this.profile, sr);
+        this.rotating8d = new Streaming51Rotating8D(this.tgtGains, this.orbitPeriodSec, sr);
       }
     };
   }
@@ -132,6 +152,25 @@ class SurroundXMatrix51Processor extends AudioWorkletProcessor {
       srOut.fill(0);
       if (out2?.[0]) out2[0].fill(0);
       if (out2?.[1]) out2[1].fill(0);
+      return true;
+    }
+
+    if (this.mode === '5.1-8d') {
+      const leftIn = input[0];
+      const rightIn = input.length > 1 && input[1] ? input[1] : leftIn;
+      this.rotating8d.processStereoBlockToSixAndDownmix(
+        leftIn,
+        rightIn,
+        flOut,
+        frOut,
+        cOut,
+        lfeOut,
+        slOut,
+        srOut,
+        stL,
+        stR,
+        frameCount,
+      );
       return true;
     }
 

@@ -30,6 +30,7 @@ export interface LoadedTrackStreamInfo {
   durationSec: number;
   sampleRate: number;
   sourceChannels: number;
+  previewSupported?: boolean;
 }
 
 interface BusNodes {
@@ -252,7 +253,8 @@ export class StageAudioPlayer {
     const nextUrl = URL.createObjectURL(source);
     this.objectUrl = nextUrl;
 
-    const metaDuration = await new Promise<number>((resolve, reject) => {
+    let previewSupported = true;
+    const metaDuration = await new Promise<number>((resolve) => {
       let settled = false;
       const cleanup = () => {
         el.removeEventListener('loadedmetadata', onMeta);
@@ -261,48 +263,41 @@ export class StageAudioPlayer {
         window.clearTimeout(timer);
       };
 
-      const finishWithDuration = (dur: number) => {
+      const finishWithDuration = (dur: number, supported = true) => {
         if (settled) return;
         settled = true;
+        previewSupported = supported;
         cleanup();
         resolve(dur);
       };
 
       const onMeta = () => {
         if (Number.isFinite(el.duration) && el.duration > 0) {
-          finishWithDuration(el.duration);
+          finishWithDuration(el.duration, true);
         }
       };
 
       const onCanPlay = () => {
         if (Number.isFinite(el.duration) && el.duration > 0) {
-          finishWithDuration(el.duration);
+          finishWithDuration(el.duration, true);
         } else {
-          finishWithDuration(headerInfo.durationSec ?? 0);
+          finishWithDuration(headerInfo.durationSec ?? 0, true);
         }
       };
 
       const onErr = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (headerInfo.durationSec && headerInfo.durationSec > 0) {
-          resolve(headerInfo.durationSec);
-        } else {
-          reject(new Error('Browser audio decoder could not stream this container.'));
-        }
+        // Native <audio> cannot stream containers like .ac3, .dts, or .mkv on all browsers,
+        // but FFmpeg WASM still decodes and converts them cleanly.
+        finishWithDuration(headerInfo.durationSec ?? 0, false);
       };
 
       const timer = window.setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
         const dur =
           Number.isFinite(el.duration) && el.duration > 0
             ? el.duration
             : (headerInfo.durationSec ?? 0);
-        resolve(dur);
-      }, 6000);
+        finishWithDuration(dur, Number.isFinite(el.duration) && el.duration > 0);
+      }, 4500);
 
       el.addEventListener('loadedmetadata', onMeta);
       el.addEventListener('canplay', onCanPlay);
@@ -324,7 +319,7 @@ export class StageAudioPlayer {
     this.trackDurationSec = resolvedDuration;
     this.trackSampleRate = headerInfo.sampleRate || 48000;
     this.trackChannels = Math.max(1, headerInfo.sourceChannels || 2);
-    this.hasLoadedTrack = true;
+    this.hasLoadedTrack = previewSupported;
 
     this.onLoadStateCallback?.(false);
     this.onTimeCallback?.(0, false);
@@ -333,6 +328,7 @@ export class StageAudioPlayer {
       durationSec: this.trackDurationSec,
       sampleRate: this.trackSampleRate,
       sourceChannels: this.trackChannels,
+      previewSupported,
     };
   }
 
@@ -385,6 +381,8 @@ export class StageAudioPlayer {
         gains: computeEffectiveChannelGains(channels),
         profile: upmixProfile,
         isDiscrete6Ch: this.trackChannels >= 6,
+        mode: exportFormat === '8d-51-ac3' ? '5.1-8d' : '5.1',
+        orbitPeriodSec: nextPeriod,
       });
     } else if (this.busGains && this.ctx) {
       this.applyBusGains(this.ctx, this.busGains);
@@ -850,6 +848,8 @@ export class StageAudioPlayer {
           gains: computeEffectiveChannelGains(this.channels),
           profile: this.upmixProfile,
           isDiscrete6Ch: this.trackChannels >= 6,
+          mode: this.exportFormat === '8d-51-ac3' ? '5.1-8d' : '5.1',
+          orbitPeriodSec: this.orbitPeriodSec,
         },
       });
 
@@ -972,12 +972,39 @@ export class StageAudioPlayer {
       vocalMonoSum.gain.value = 0.5;
       lVocal.output.connect(vocalMonoSum);
       rVocal.output.connect(vocalMonoSum);
-      vocalMonoSum.connect(centerAnalyser);
+
+      // Full-range center (Dolby Pro Logic II Music style): beat/kick punch (65–175 Hz) + vocals + air
+      const centerLowSum = ctx.createGain();
+      centerLowSum.gain.value = 0.42;
+      const centerLowHp = createLR4Pair('highpass', 65);
+      lLow.output.connect(centerLowSum);
+      rLow.output.connect(centerLowSum);
+      centerLowSum.connect(centerLowHp.input);
+
+      const centerAirSum = ctx.createGain();
+      centerAirSum.gain.value = 0.36;
+      lAir.output.connect(centerAirSum);
+      rAir.output.connect(centerAirSum);
+
+      const centerFullSum = ctx.createGain();
+      centerFullSum.gain.value = 0.78;
+      centerLowHp.output.connect(centerFullSum);
+      vocalMonoSum.connect(centerFullSum);
+      centerAirSum.connect(centerFullSum);
+      centerFullSum.connect(centerAnalyser);
       centerAnalyser.connect(busGains.C);
 
       const vocalCancelGain = ctx.createGain();
       vocalCancelGain.gain.value = -0.68;
       vocalMonoSum.connect(vocalCancelGain);
+
+      const lowCenterTrim = ctx.createGain();
+      lowCenterTrim.gain.value = -0.32;
+      centerLowHp.output.connect(lowCenterTrim);
+
+      const airCenterTrim = ctx.createGain();
+      airCenterTrim.gain.value = -0.36;
+      centerAirSum.connect(airCenterTrim);
 
       const frontLSum = ctx.createGain();
       frontLSum.gain.value = 1.0;
@@ -985,6 +1012,8 @@ export class StageAudioPlayer {
       lAir.output.connect(frontLSum);
       lVocal.output.connect(frontLSum);
       vocalCancelGain.connect(frontLSum);
+      lowCenterTrim.connect(frontLSum);
+      airCenterTrim.connect(frontLSum);
       frontLSum.connect(leftAnalyser);
       leftAnalyser.connect(busGains.FL);
 
@@ -994,6 +1023,8 @@ export class StageAudioPlayer {
       rAir.output.connect(frontRSum);
       rVocal.output.connect(frontRSum);
       vocalCancelGain.connect(frontRSum);
+      lowCenterTrim.connect(frontRSum);
+      airCenterTrim.connect(frontRSum);
       frontRSum.connect(rightAnalyser);
       rightAnalyser.connect(busGains.FR);
 
@@ -1043,7 +1074,12 @@ export class StageAudioPlayer {
       routeBusOutputs();
       cleanupNodes.push(
         vocalMonoSum,
+        centerLowSum,
+        centerAirSum,
+        centerFullSum,
         vocalCancelGain,
+        lowCenterTrim,
+        airCenterTrim,
         frontLSum,
         frontRSum,
         surrMidCancel,

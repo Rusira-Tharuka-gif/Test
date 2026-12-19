@@ -17,6 +17,9 @@ test('parseAudioHeaderBytes reads WAV sampleRate, channels, and exact duration f
 
   assert.equal(parsed.sampleRate, 48000);
   assert.equal(parsed.sourceChannels, 2);
+  assert.equal(parsed.isPcm16Stereo48kWav, true);
+  assert.equal(parsed.dataOffset, 44);
+  assert.equal(parsed.dataSize, 6 * 48000 * 4);
   assert.ok(parsed.durationSec !== null && Math.abs(parsed.durationSec - 6) < 0.05);
 });
 
@@ -107,4 +110,14 @@ test('computeAdaptiveChunkDurationSec picks frame-aligned windows maximizing des
   assert.equal(isFastInputSeekFormat('mov'), false);
   assert.equal(isFastInputSeekFormat('m4a'), false);
   assert.equal(isFastInputSeekFormat('mp3'), false);
+
+  // Heavy 75-minute (4500s) tracks must remain bounded and frame-aligned
+  const longWindows = computeChunkWindows(4500, 40, 5400);
+  assert.equal(longWindows.length, 113);
+  assert.equal(longWindows[longWindows.length - 1].startSec, 4480);
+  assert.equal(longWindows[longWindows.length - 1].durationSec, 20);
+  const longDesktop6ch = computeAdaptiveChunkDurationSec(400 * 1024 * 1024, 3600, true, false);
+  assert.equal(longDesktop6ch, 24);
+  assert.equal((longDesktop6ch * 48000) % 1536, 0);
+  assert.equal((longDesktop6ch * 48000) % 512, 0);
 });

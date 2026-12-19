@@ -105,6 +105,7 @@ const FALLBACK_EXT_BY_FORMAT: Record<ExportFormat, string> = {
   dts: 'dts',
   flac: 'flac',
   '8d-spatial': 'mp3',
+  '8d-51-ac3': 'ac3',
 };
 
 const NATIVE_CHUNK_BYTES = 768 * 1024; // 768 KB (exact multiple of 3 for clean Base64 framing)
@@ -146,6 +147,7 @@ export function resolveExportMimeType(
 ): string {
   switch (format) {
     case 'ac3':
+    case '8d-51-ac3':
       return 'audio/ac3';
     case 'dts':
       return 'audio/vnd.dts';

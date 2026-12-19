@@ -2,6 +2,9 @@ export interface ParsedAudioHeader {
   sampleRate: number;
   sourceChannels: number;
   durationSec: number | null;
+  dataOffset?: number;
+  dataSize?: number;
+  isPcm16Stereo48kWav?: boolean;
 }
 
 const MPEG_SAMPLERATES: Record<number, number[]> = {
@@ -12,7 +15,7 @@ const MPEG_SAMPLERATES: Record<number, number[]> = {
 
 /**
  * Parses lightweight container header metadata from just the first <= 64 KB of an audio file,
- * avoiding full-file ArrayBuffer allocations on 15MB–250MB+ tracks.
+ * avoiding full-file ArrayBuffer allocations on 15MB–1GB+ tracks.
  */
 export function parseAudioHeaderBytes(
   bytes: Uint8Array,
@@ -35,26 +38,46 @@ export function parseAudioHeaderBytes(
   // 1. RIFF / WAVE
   if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') {
     let pos = 12;
+    let audioFormat = 0;
     let channels = 2;
     let sampleRate = 48000;
     let byteRate = 0;
+    let bitsPerSample = 0;
+    let dataOffset = 0;
     let dataSize = 0;
     while (pos + 8 <= bytes.byteLength) {
       const id = ascii(pos, 4);
       const size = view.getUint32(pos + 4, true);
       const payload = pos + 8;
       if (id === 'fmt ' && payload + 16 <= bytes.byteLength) {
+        audioFormat = view.getUint16(payload, true);
         channels = Math.max(1, view.getUint16(payload + 2, true));
         sampleRate = Math.max(8000, view.getUint32(payload + 4, true));
         byteRate = view.getUint32(payload + 8, true);
+        bitsPerSample = view.getUint16(payload + 14, true);
       } else if (id === 'data') {
+        dataOffset = payload;
         dataSize = size > 0 && totalFileSizeBytes > payload ? Math.min(size, totalFileSizeBytes - payload) : size;
         break;
       }
       pos = payload + size + (size % 2);
     }
     const durationSec = byteRate > 0 && dataSize > 0 ? dataSize / byteRate : null;
-    return { sampleRate, sourceChannels: channels, durationSec };
+    const isPcm16Stereo48kWav =
+      audioFormat === 1 &&
+      channels === 2 &&
+      sampleRate === 48000 &&
+      bitsPerSample === 16 &&
+      dataOffset >= 44 &&
+      dataSize >= 4;
+    return {
+      sampleRate,
+      sourceChannels: channels,
+      durationSec,
+      dataOffset: dataOffset || undefined,
+      dataSize: dataSize || undefined,
+      isPcm16Stereo48kWav,
+    };
   }
 
   // 2. FLAC (fLaC + STREAMINFO)
@@ -153,7 +176,7 @@ export interface ChunkTimeWindow {
 export function computeChunkWindows(
   totalDurationSec: number,
   chunkDurationSec = 20,
-  maxDurationSec = 1800,
+  maxDurationSec = 5400,
 ): ChunkTimeWindow[] {
   const safeDur = Math.max(0.1, Math.min(maxDurationSec, Number.isFinite(totalDurationSec) && totalDurationSec > 0 ? totalDurationSec : chunkDurationSec));
   const windows: ChunkTimeWindow[] = [];
@@ -175,8 +198,8 @@ export function computeChunkWindows(
 /**
  * Chooses a frame-aligned chunk duration (multiples of 4s @ 48 kHz = exact multiples of
  * 1,536 AC3 frames and 512 DTS frames). Standard & heavy desktop tracks use 60s stereo
- * blocks (40s for discrete 6ch) so memory stays bounded (~11.5-34.5 MB per chunk) while
- * cutting FFmpeg WASM invocations and container re-seeks by up to 3x.
+ * blocks (40s for discrete 6ch or ultra-heavy/long tracks) so WASM memory stays bounded
+ * while cutting FFmpeg WASM invocations and container re-seeks by up to 3x.
  */
 export function computeAdaptiveChunkDurationSec(
   sourceSizeBytes: number,
@@ -188,6 +211,9 @@ export function computeAdaptiveChunkDurationSec(
   if (isDiscrete6Ch) {
     if (!isMobile && mb <= 220 && durationSec <= 1800) {
       return 40;
+    }
+    if (!isMobile && durationSec > 1800) {
+      return 24;
     }
     return durationSec > 0 && durationSec <= 240 && mb <= 32 ? 40 : 20;
   }

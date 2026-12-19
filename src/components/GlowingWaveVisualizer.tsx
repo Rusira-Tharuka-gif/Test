@@ -19,11 +19,11 @@ interface GlowingWaveVisualizerProps {
 }
 
 const MODE_STATUS_LABELS: Record<WaveActivityMode, string> = {
-  idle: 'STANDBY · AWAITING AUDIO',
-  loaded: 'TRACK READY · PLAY TO MONITOR',
-  playing: 'LIVE SPECTRUM · REAL-TIME DSP',
-  converting: 'ACTIVE 5.1 MATRIX ENCODE',
-  sweeping: 'CALIBRATION TONE SWEEP',
+  idle: 'Standby',
+  loaded: 'Track Ready',
+  playing: 'Live DSP',
+  converting: 'Active Matrix Encode',
+  sweeping: 'Calibration Sweep',
 };
 
 export function GlowingWaveVisualizer({
@@ -67,12 +67,38 @@ export function GlowingWaveVisualizer({
 
     let cssWidth = Math.max(240, container.clientWidth || 640);
     let cssHeight = Math.max(60, container.clientHeight || 76);
-    let dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    let dpr = Math.min(2, window.devicePixelRatio || 1);
+    let cachedFillGrad: CanvasGradient | null = null;
+    let cachedRibbonGrad: CanvasGradient | null = null;
+    let isInViewport = true;
+
+    const ptsX = new Float32Array(STUDIO_BAND_COUNT);
+    const ptsY = new Float32Array(STUDIO_BAND_COUNT);
+    const peaksY = new Float32Array(STUDIO_BAND_COUNT);
+
+    const rebuildGradients = () => {
+      const padX = 10;
+      const spanW = Math.max(40, cssWidth - padX * 2);
+      const baselineY = Math.round(cssHeight * 0.76);
+      const maxExcursion = Math.max(20, baselineY - 8);
+
+      const fg = ctx.createLinearGradient(padX, baselineY - maxExcursion, padX + spanW, baselineY);
+      fg.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
+      fg.addColorStop(0.5, 'rgba(99, 102, 241, 0.2)');
+      fg.addColorStop(1, 'rgba(168, 85, 247, 0.24)');
+      cachedFillGrad = fg;
+
+      const rg = ctx.createLinearGradient(padX, 0, padX + spanW, 0);
+      rg.addColorStop(0, '#22D3EE');
+      rg.addColorStop(0.5, '#38BDF8');
+      rg.addColorStop(1, '#A78BFA');
+      cachedRibbonGrad = rg;
+    };
 
     const syncSize = () => {
       const w = Math.max(240, container.clientWidth || 640);
       const h = Math.max(60, container.clientHeight || 76);
-      dpr = Math.min(2.5, window.devicePixelRatio || 1);
+      dpr = Math.min(2, window.devicePixelRatio || 1);
       cssWidth = w;
       cssHeight = h;
       const backingW = Math.round(w * dpr);
@@ -81,31 +107,65 @@ export function GlowingWaveVisualizer({
         canvas.width = backingW;
         canvas.height = backingH;
       }
+      rebuildGradients();
     };
 
     syncSize();
-
-    const resizeObserver =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
-            syncSize();
-            if (reducedMotion) {
-              drawFrame(performance.now(), true);
-            }
-          })
-        : null;
-    resizeObserver?.observe(container);
 
     let rafId = 0;
     let lastNow = performance.now();
     let lastPaint = 0;
 
+    const scheduleIfNeeded = () => {
+      const { activityMode: curMode } = stateRef.current;
+      const isCurrentlyActive = curMode === 'playing' || curMode === 'sweeping' || curMode === 'converting';
+      if (
+        !reducedMotion &&
+        isInViewport &&
+        document.visibilityState !== 'hidden' &&
+        (isCurrentlyActive || smoothedEnergyRef.current > 0.002)
+      ) {
+        rafId = requestAnimationFrame((ts) => drawFrame(ts, false));
+      } else {
+        rafId = 0;
+      }
+    };
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            syncSize();
+            drawFrame(performance.now(), true);
+          })
+        : null;
+    resizeObserver?.observe(container);
+
+    const intersectionObserver =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const entry = entries[0];
+              if (!entry) return;
+              isInViewport = entry.isIntersecting;
+              if (isInViewport && rafId === 0) {
+                lastNow = performance.now();
+                drawFrame(lastNow, true);
+              } else if (!isInViewport && rafId !== 0) {
+                cancelAnimationFrame(rafId);
+                rafId = 0;
+              }
+            },
+            { threshold: 0.02 },
+          )
+        : null;
+    intersectionObserver?.observe(container);
+
     const drawFrame = (now: number, force = false) => {
-      // Pace rendering at ~50fps (20ms interval) for silky animation with zero GPU jank
-      if (!force && now - lastPaint < 20) {
-        if (!reducedMotion) {
-          rafId = requestAnimationFrame((ts) => drawFrame(ts, false));
-        }
+      const { activityMode: curMode } = stateRef.current;
+      const isCurrentlyActive = curMode === 'playing' || curMode === 'sweeping' || curMode === 'converting';
+      const minIntervalMs = isCurrentlyActive || smoothedEnergyRef.current > 0.002 ? 22 : 120;
+      if (!force && now - lastPaint < minIntervalMs) {
+        scheduleIfNeeded();
         return;
       }
       lastPaint = now;
@@ -176,7 +236,6 @@ export function GlowingWaveVisualizer({
         }
       }
 
-      // Smooth master audio energy with fast attack and silky musical release
       const prevE = smoothedEnergyRef.current;
       const eRate = targetEnergy >= prevE ? 18.0 : 4.8;
       const eAlpha = 1 - Math.exp(-dtSec * eRate);
@@ -204,12 +263,10 @@ export function GlowingWaveVisualizer({
       const n = STUDIO_BAND_COUNT;
       const isAudiblyActive = isActive && smoothedEnergyRef.current > 0.015;
 
-      // 1. Studio Precision Decibel Reference Grid Lines
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.07)';
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 4]);
 
-      // -6 dB and -18 dB reference levels
       const gridLevels = [0.75, 0.38];
       for (const level of gridLevels) {
         const gy = Math.round(baselineY - maxExcursion * level);
@@ -219,19 +276,13 @@ export function GlowingWaveVisualizer({
         ctx.stroke();
       }
 
-      // Clean Solid Studio Baseline
       ctx.setLineDash([]);
-      ctx.strokeStyle = isAudiblyActive ? 'rgba(0, 240, 255, 0.28)' : 'rgba(148, 163, 184, 0.15)';
+      ctx.strokeStyle = isAudiblyActive ? 'rgba(139, 92, 246, 0.35)' : 'rgba(129, 140, 248, 0.16)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(padX, baselineY);
       ctx.lineTo(padX + spanW, baselineY);
       ctx.stroke();
-
-      // Compute display points for each frequency band
-      const ptsX = new Float32Array(n);
-      const ptsY = new Float32Array(n);
-      const peaksY = new Float32Array(n);
 
       for (let i = 0; i < n; i++) {
         const u = n > 1 ? i / (n - 1) : 0.5;
@@ -241,24 +292,14 @@ export function GlowingWaveVisualizer({
 
         const rawBand = waveState.bands[i];
         const bandAmp = isAudiblyActive ? Math.min(1.0, rawBand * taper * 1.1) : 0;
-        // Calm resting breath when paused/idle
-        const idleBreath = isAudiblyActive ? 0 : 0.02 * Math.sin(u * Math.PI * 3 - t * 1.8) * taper;
-        const totalAmp = Math.max(0, bandAmp + idleBreath);
-
-        ptsY[i] = baselineY - totalAmp * maxExcursion;
+        ptsY[i] = baselineY - bandAmp * maxExcursion;
 
         const rawPeak = waveState.peakCaps[i];
         const peakAmp = isAudiblyActive ? Math.min(1.0, rawPeak * taper * 1.08) : 0;
         peaksY[i] = baselineY - peakAmp * maxExcursion;
       }
 
-      // 2. Luminous Gradient Area Fill Under Frequency Curve
-      if (isAudiblyActive || smoothE > 0.005) {
-        const fillGrad = ctx.createLinearGradient(padX, baselineY - maxExcursion, padX + spanW, baselineY);
-        fillGrad.addColorStop(0, 'rgba(0, 240, 255, 0.24)');
-        fillGrad.addColorStop(0.5, 'rgba(56, 189, 248, 0.20)');
-        fillGrad.addColorStop(1, 'rgba(168, 85, 247, 0.24)');
-
+      if ((isAudiblyActive || smoothE > 0.005) && cachedFillGrad) {
         ctx.beginPath();
         ctx.moveTo(ptsX[0], baselineY);
         ctx.lineTo(ptsX[0], ptsY[0]);
@@ -272,30 +313,10 @@ export function GlowingWaveVisualizer({
         ctx.lineTo(ptsX[n - 1], baselineY);
         ctx.closePath();
 
-        ctx.fillStyle = fillGrad;
-        ctx.fill();
-
-        // 3. Subtle Sub-Baseline Mirrored Reflection (Depth Realism)
-        const reflectGrad = ctx.createLinearGradient(0, baselineY, 0, cssHeight);
-        reflectGrad.addColorStop(0, 'rgba(0, 240, 255, 0.12)');
-        reflectGrad.addColorStop(1, 'rgba(0, 240, 255, 0.0)');
-
-        ctx.beginPath();
-        ctx.moveTo(ptsX[0], baselineY);
-        for (let i = 1; i < n - 1; i++) {
-          const rx = ptsX[i];
-          const ry = baselineY + (baselineY - ptsY[i]) * 0.22;
-          const nextRx = ptsX[i + 1];
-          const nextRy = baselineY + (baselineY - ptsY[i + 1]) * 0.22;
-          ctx.quadraticCurveTo(rx, ry, (rx + nextRx) * 0.5, (ry + nextRy) * 0.5);
-        }
-        ctx.lineTo(ptsX[n - 1], baselineY);
-        ctx.closePath();
-        ctx.fillStyle = reflectGrad;
+        ctx.fillStyle = cachedFillGrad;
         ctx.fill();
       }
 
-      // 4. Precision Studio Frequency Rungs (Crisp Vertical Columns)
       const stepW = spanW / n;
       const barW = Math.max(1.5, Math.min(4.0, stepW * 0.52));
 
@@ -307,33 +328,24 @@ export function GlowingWaveVisualizer({
         const by = ptsY[i];
         const u = n > 1 ? i / (n - 1) : 0.5;
 
-        // Color mapped dynamically across frequency: Cyan (Bass) -> Sky (Mid) -> Violet (Treble)
-        let barColor = 'rgba(0, 240, 255, 0.42)';
+        let barColor = 'rgba(34, 211, 238, 0.44)';
         if (u > 0.65) {
-          barColor = 'rgba(168, 85, 247, 0.45)';
+          barColor = 'rgba(167, 139, 250, 0.45)';
         } else if (u > 0.35) {
           barColor = 'rgba(56, 189, 248, 0.42)';
         }
 
         ctx.fillStyle = barColor;
-        if (typeof ctx.roundRect === 'function') {
-          ctx.beginPath();
-          ctx.roundRect(bx, by, barW, h, [Math.min(1.5, barW * 0.5), Math.min(1.5, barW * 0.5), 0, 0]);
-          ctx.fill();
-        } else {
-          ctx.fillRect(bx, by, barW, h);
-        }
+        ctx.fillRect(bx, by, barW, h);
       }
 
-      // 5. Floating Transient Peak Pips (Studio Meter Peak Hold)
       if (isAudiblyActive) {
         for (let i = 0; i < n; i++) {
           const py = peaksY[i];
           const curY = ptsY[i];
-          // Only show floating peak if it sits cleanly above current instantaneous level
           if (baselineY - py > 3 && py < curY - 2) {
             const u = n > 1 ? i / (n - 1) : 0.5;
-            let peakColor = '#00F0FF';
+            let peakColor = '#22D3EE';
             if (u > 0.65) peakColor = '#C084FC';
             else if (u > 0.35) peakColor = '#38BDF8';
 
@@ -345,15 +357,8 @@ export function GlowingWaveVisualizer({
         }
       }
 
-      // 6. Master Glowing Frequency Contour Ribbon (Dual-Layer: Translucent Halo + Sharp Core)
-      const ribbonGrad = ctx.createLinearGradient(padX, 0, padX + spanW, 0);
-      ribbonGrad.addColorStop(0, '#00F0FF');
-      ribbonGrad.addColorStop(0.5, '#38BDF8');
-      ribbonGrad.addColorStop(1, '#A855F7');
-
-      // Layer A: Soft outer glowing neon halo (zero CPU blur filter overhead)
-      ctx.strokeStyle = 'rgba(0, 240, 255, 0.22)';
-      ctx.lineWidth = 5.0 + smoothE * 1.5;
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.2)';
+      ctx.lineWidth = 4.5 + smoothE * 1.4;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.beginPath();
@@ -366,31 +371,30 @@ export function GlowingWaveVisualizer({
       ctx.lineTo(ptsX[n - 1], ptsY[n - 1]);
       ctx.stroke();
 
-      // Layer B: Ultra-crisp precision top spline
-      ctx.strokeStyle = ribbonGrad;
-      ctx.lineWidth = 2.0 + smoothE * 0.6;
-      ctx.beginPath();
-      ctx.moveTo(ptsX[0], ptsY[0]);
-      for (let i = 1; i < n - 1; i++) {
-        const cx = (ptsX[i] + ptsX[i + 1]) * 0.5;
-        const cy = (ptsY[i] + ptsY[i + 1]) * 0.5;
-        ctx.quadraticCurveTo(ptsX[i], ptsY[i], cx, cy);
+      if (cachedRibbonGrad) {
+        ctx.strokeStyle = cachedRibbonGrad;
+        ctx.lineWidth = 2.0 + smoothE * 0.6;
+        ctx.beginPath();
+        ctx.moveTo(ptsX[0], ptsY[0]);
+        for (let i = 1; i < n - 1; i++) {
+          const cx = (ptsX[i] + ptsX[i + 1]) * 0.5;
+          const cy = (ptsY[i] + ptsY[i + 1]) * 0.5;
+          ctx.quadraticCurveTo(ptsX[i], ptsY[i], cx, cy);
+        }
+        ctx.lineTo(ptsX[n - 1], ptsY[n - 1]);
+        ctx.stroke();
       }
-      ctx.lineTo(ptsX[n - 1], ptsY[n - 1]);
-      ctx.stroke();
 
       ctx.restore();
 
-      if (!reducedMotion && document.visibilityState !== 'hidden') {
-        rafId = requestAnimationFrame((ts) => drawFrame(ts, false));
-      }
+      scheduleIfNeeded();
     };
 
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && !reducedMotion) {
+      if (document.visibilityState === 'visible' && !reducedMotion && isInViewport) {
         if (rafId) cancelAnimationFrame(rafId);
         lastNow = performance.now();
-        rafId = requestAnimationFrame((ts) => drawFrame(ts, true));
+        drawFrame(lastNow, true);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -401,80 +405,54 @@ export function GlowingWaveVisualizer({
       if (rafId) cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', handleVisibility);
       resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
     };
-  }, [liveLevelsRef]);
+  }, [liveLevelsRef, activityMode]);
 
-  const statusLabel = MODE_STATUS_LABELS[activityMode] ?? 'STANDBY';
-  const compactStatusLabel =
-    activityMode === 'playing'
-      ? 'LIVE DSP'
-      : activityMode === 'converting'
-        ? '5.1 ENCODE'
-        : activityMode === 'sweeping'
-          ? 'SWEEPING'
-          : activityMode === 'loaded'
-            ? 'TRACK READY'
-            : 'STANDBY';
+  const statusLabel = MODE_STATUS_LABELS[activityMode] ?? 'Standby';
   const isPulseActive = activityMode === 'playing' || activityMode === 'converting' || activityMode === 'sweeping';
 
   return (
     <div
       data-testid="glowing-wave-visualizer"
       data-wave-mode={activityMode}
-      className={`relative w-full min-w-0 max-w-full rounded-xl bg-[#06080D]/95 border overflow-hidden flex flex-col transition-colors duration-200 ease-out ${
-        isPulseActive
-          ? 'border-[#00F0FF]/55 shadow-[inset_0_1px_0_rgba(0,240,255,0.22),inset_0_-1px_12px_rgba(0,0,0,0.85),0_0_24px_-8px_rgba(0,240,255,0.32)]'
-          : 'border-cyan-400/25 shadow-[inset_0_1px_0_rgba(0,240,255,0.12),inset_0_-1px_12px_rgba(0,0,0,0.85)]'
+      style={{ contain: 'layout style' }}
+      className={`glass-well relative w-full min-w-0 max-w-full rounded-xl overflow-hidden flex flex-col transition-colors duration-150 ${
+        isPulseActive ? 'border-violet-400/50 shadow-[0_0_20px_-8px_rgba(139,92,246,0.42)]' : ''
       }`}
       aria-hidden="true"
     >
-      {/* Precision Studio Telemetry Header */}
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-3 py-1.5 text-[10px] font-mono tracking-wider select-none border-b border-cyan-400/10 min-w-0">
-        <div className="flex items-center gap-1.5 text-cyan-300/85 min-w-0">
-          <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 transition-transform duration-200 ${
-              isPulseActive ? 'bg-[#00F0FF] animate-badge-breathe scale-110' : 'bg-slate-600'
-            }`}
-          />
-          <span className="font-semibold text-slate-200 whitespace-nowrap">SPECTRUM ANALYZER</span>
-          <span className="text-slate-600 hidden md:inline">·</span>
-          <span className="text-slate-400 hidden md:inline whitespace-nowrap">64-BAND LOG</span>
+      <div className="flex items-center justify-between gap-3 px-3.5 py-2 text-[11px] font-mono select-none border-b border-indigo-400/18">
+        <div className="flex items-center gap-2 text-indigo-100/85 min-w-0">
+          <span className="font-semibold text-white whitespace-nowrap">Spectrum Analyzer</span>
+          <span className="text-indigo-400/60 hidden sm:inline">·</span>
+          <span className="text-indigo-200/70 hidden sm:inline whitespace-nowrap">64-Band Log</span>
         </div>
 
-        <div className="flex items-center gap-1.5 text-slate-400 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           {isPulseActive && (
-            <span className="inline-flex items-end gap-[2px] h-2.5 mr-0.5" aria-hidden="true">
-              <span className="w-[2px] h-full rounded-full bg-[#00F0FF] animate-eq-bar-1" />
-              <span className="w-[2px] h-full rounded-full bg-sky-300 animate-eq-bar-2" />
-              <span className="w-[2px] h-full rounded-full bg-violet-400 animate-eq-bar-3" />
+            <span className="inline-flex items-end gap-[2px] h-2.5" aria-hidden="true">
+              <span className="w-[2px] h-full rounded-full bg-sky-400 animate-eq-bar-1" />
+              <span className="w-[2px] h-full rounded-full bg-indigo-400 animate-eq-bar-2" />
+              <span className="w-[2px] h-full rounded-full bg-purple-400 animate-eq-bar-3" />
             </span>
           )}
-          <span
-            className={`text-[9.5px] sm:text-[10px] font-semibold tracking-wider whitespace-nowrap transition-colors duration-200 ${
-              isPulseActive ? 'text-[#00F0FF]' : 'text-slate-400'
-            }`}
-          >
-            <span className="sm:hidden">{compactStatusLabel}</span>
-            <span className="hidden sm:inline">{statusLabel}</span>
+          <span className={`font-medium whitespace-nowrap ${isPulseActive ? 'text-sky-300' : 'text-indigo-200/70'}`}>
+            {statusLabel}
           </span>
         </div>
       </div>
 
-      {/* Main Studio Canvas Viewport */}
       <div ref={containerRef} className="relative w-full h-16 sm:h-20 min-h-[64px]">
-        <canvas
-          ref={canvasRef}
-          className="w-full h-full block pointer-events-none"
-        />
+        <canvas ref={canvasRef} className="w-full h-full block pointer-events-none" />
       </div>
 
-      {/* Logarithmic Frequency Range Anchor Bar */}
-      <div className="flex items-center justify-between gap-2 px-3 py-1 text-[9px] font-mono text-slate-500 border-t border-cyan-400/10 bg-[#040609]/70 select-none">
-        <span className="text-cyan-400/80 font-medium whitespace-nowrap">30 Hz · SUB</span>
-        <span className="text-sky-400/70 hidden sm:inline whitespace-nowrap">120 Hz · BASS</span>
-        <span className="text-sky-300/80 font-medium whitespace-nowrap">1 kHz · MID</span>
-        <span className="text-violet-400/70 hidden sm:inline whitespace-nowrap">4 kHz · PRESENCE</span>
-        <span className="text-purple-400/80 font-medium whitespace-nowrap">16 kHz · AIR</span>
+      <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 text-[10px] font-mono tabular-nums text-indigo-200/65 border-t border-indigo-400/18 bg-[#050510]/88 select-none">
+        <span className="whitespace-nowrap">30 Hz</span>
+        <span className="hidden sm:inline whitespace-nowrap">120 Hz</span>
+        <span className="whitespace-nowrap">1 kHz</span>
+        <span className="hidden sm:inline whitespace-nowrap">4 kHz</span>
+        <span className="whitespace-nowrap">16 kHz</span>
       </div>
     </div>
   );

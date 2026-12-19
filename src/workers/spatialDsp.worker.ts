@@ -3,12 +3,13 @@ import {
   decodePcmWavToChannels,
   encodeDiscreteSixChannelsToWav,
   parsePcmWavHeader,
+  Streaming51Rotating8D,
   Streaming8DBinaural,
   StreamingMatrixUpmix51,
 } from '../utils/channelMath';
 
 interface WorkerInitPayload {
-  mode: '5.1' | '8d';
+  mode: '5.1' | '8d' | '5.1-8d';
   isDiscrete6Ch: boolean;
   effectiveGains: Record<ChannelId, number>;
   upmixProfile: UpmixProfile;
@@ -37,7 +38,7 @@ type WorkerRequest =
   | { id: number; type: 'processFloatChunk'; payload: WorkerProcessFloatPayload }
   | { id: number; type: 'finish' };
 
-let sessionMode: '5.1' | '8d' = '5.1';
+let sessionMode: '5.1' | '8d' | '5.1-8d' = '5.1';
 let sessionDiscrete6Ch = false;
 let sessionSampleRate = 48000;
 let sessionGains: Record<ChannelId, number> = {
@@ -50,6 +51,7 @@ let sessionGains: Record<ChannelId, number> = {
 };
 let sessionUpmix: StreamingMatrixUpmix51 | null = null;
 let session8d: Streaming8DBinaural | null = null;
+let session51Rotating8d: Streaming51Rotating8D | null = null;
 let sumSq = new Float64Array(6);
 let totalProcessedFrames = 0;
 let carryLeft: Float32Array | null = null;
@@ -68,6 +70,7 @@ function concatFloat32(prev: Float32Array | null, next: Float32Array): Float32Ar
 function resetState() {
   sessionUpmix = null;
   session8d = null;
+  session51Rotating8d = null;
   sumSq = new Float64Array(6);
   totalProcessedFrames = 0;
   carryLeft = null;
@@ -97,6 +100,12 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
           reverbMix: 0.25,
           bassAnchor: 0.28,
         });
+      } else if (p.mode === '5.1-8d') {
+        session51Rotating8d = new Streaming51Rotating8D(
+          p.effectiveGains,
+          p.orbitPeriodSec,
+          p.sampleRate,
+        );
       } else if (!p.isDiscrete6Ch) {
         sessionUpmix = new StreamingMatrixUpmix51(
           p.effectiveGains,
@@ -167,6 +176,27 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         return;
       }
 
+      if (sessionMode === '5.1-8d') {
+        if (!session51Rotating8d) {
+          throw new Error('5.1 rotating 8D processor not initialized in DSP worker.');
+        }
+        const wavOut = session51Rotating8d.processRangeToWavBytes(
+          left,
+          right,
+          0,
+          emitFrames,
+          sessionSampleRate,
+          sumSq,
+          applyEndFade,
+        );
+        const outBuf = wavOut.buffer as ArrayBuffer;
+        workerScope.postMessage(
+          { id, ok: true, result: { outBuffer: outBuf, byteLength: wavOut.byteLength } },
+          [outBuf],
+        );
+        return;
+      }
+
       if (!sessionUpmix) {
         throw new Error('5.1 matrix processor not initialized in DSP worker.');
       }
@@ -191,7 +221,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       const { wavBuffer, applyEndFade, emitRawStereoPcm, isLastChunk = true } = event.data.payload;
 
       // Zero-large-allocation fast streaming path for FFmpeg's standard little-endian Int16 stereo WAV chunks
-      if (!sessionDiscrete6Ch && wavBuffer.byteLength > 0) {
+      if ((sessionMode === '5.1-8d' || !sessionDiscrete6Ch) && wavBuffer.byteLength > 0) {
         const wavBytes = new Uint8Array(wavBuffer);
         const hdr = parsePcmWavHeader(wavBytes);
         if (hdr.isFastLittleEndianInt16Stereo) {
@@ -268,6 +298,28 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
             return;
           }
 
+          if (sessionMode === '5.1-8d') {
+            if (!session51Rotating8d) {
+              throw new Error('5.1 rotating 8D processor not initialized in DSP worker.');
+            }
+            const wavOut = session51Rotating8d.processInterleavedInt16StereoToWavBytes(
+              pcm16,
+              0,
+              consumedFromPcm,
+              sessionSampleRate,
+              sumSq,
+              applyEndFade,
+              usedPrevCarryL,
+              usedPrevCarryR,
+            );
+            const outBuf = wavOut.buffer as ArrayBuffer;
+            workerScope.postMessage(
+              { id, ok: true, result: { outBuffer: outBuf, byteLength: wavOut.byteLength } },
+              [outBuf],
+            );
+            return;
+          }
+
           if (!sessionUpmix) {
             throw new Error('5.1 matrix processor not initialized in DSP worker.');
           }
@@ -296,7 +348,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
           : decodePcmWavToChannels(new Uint8Array(wavBuffer));
       const rawFrames = decoded.channels[0]?.length ?? 0;
 
-      if (sessionMode !== '8d' && sessionDiscrete6Ch) {
+      if (sessionMode === '5.1' && sessionDiscrete6Ch) {
         const mergedCh: Float32Array[] = [];
         let totalFrames = Number.POSITIVE_INFINITY;
         for (let ch = 0; ch < 6; ch++) {
@@ -393,6 +445,27 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         const outBuf = outBytes.buffer as ArrayBuffer;
         workerScope.postMessage(
           { id, ok: true, result: { outBuffer: outBuf, byteLength: outBytes.byteLength } },
+          [outBuf],
+        );
+        return;
+      }
+
+      if (sessionMode === '5.1-8d') {
+        if (!session51Rotating8d) {
+          throw new Error('5.1 rotating 8D processor not initialized in DSP worker.');
+        }
+        const wavOut = session51Rotating8d.processRangeToWavBytes(
+          left,
+          right,
+          0,
+          emitFrames,
+          sessionSampleRate,
+          sumSq,
+          applyEndFade,
+        );
+        const outBuf = wavOut.buffer as ArrayBuffer;
+        workerScope.postMessage(
+          { id, ok: true, result: { outBuffer: outBuf, byteLength: wavOut.byteLength } },
           [outBuf],
         );
         return;

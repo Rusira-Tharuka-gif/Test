@@ -2,7 +2,7 @@ export type ChannelId = 'FL' | 'FR' | 'C' | 'LFE' | 'SL' | 'SR';
 
 export type UpmixProfile = 'cinema-pro' | 'ambient-hall' | 'direct-discrete';
 
-export type ExportFormat = 'ac3' | 'dts' | 'flac' | '8d-spatial';
+export type ExportFormat = 'ac3' | 'dts' | 'flac' | '8d-spatial' | '8d-51-ac3';
 
 export type SpatialContainerFormat = 'mp3' | 'wav';
 

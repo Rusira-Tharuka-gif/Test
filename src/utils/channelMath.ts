@@ -135,6 +135,8 @@ export function buildOutputFilename(
       return `${safeBase}_5.1.flac`;
     case '8d-spatial':
       return `${safeBase}_8D_Spatial.${spatialContainer}`;
+    case '8d-51-ac3':
+      return `${safeBase}_5.1_8D_Rotating.ac3`;
   }
 }
 
@@ -162,6 +164,7 @@ export function buildFfmpegArgsForFormat(
   const bitrateKbps = options.bitrateKbps ?? 448;
   switch (format) {
     case 'ac3':
+    case '8d-51-ac3':
       return [
         '-y',
         '-i',
@@ -1004,7 +1007,9 @@ export function downmixSixChannelsToStereo(
  * Shared cleanly between both offline export workers and real-time AudioWorklet live audition so
  * channel separation never drifts between web, desktop, mobile APK, and exported 5.1 bitstreams:
  * 1. Phase-Coherent 3-Band LR4 Crossover (175 Hz & 5.5 kHz) + 65 Hz main sub-rumble trim.
- * 2. Calibrated Center Isolation (C) preserving mid-band stereo width on FL/FR (no stereo collapse).
+ * 2. Full-Range Calibrated Center Extraction (C) — Dolby Pro Logic II Music-style Mid steering
+ *    preserving kick/beat punch (65–175 Hz), lead vocals (175 Hz–5.5 kHz), and snare/air (>5.5 kHz)
+ *    with smooth per-band correlation gating so wide stereo FL/FR never collapses.
  * 3. Directional Mid-Cancelled Surround Separation (SL / SR) keeping left instruments in SL and
  *    right instruments in SR without inverted -side swap, metallic allpass, or hollow echoes.
  * 4. Pure 4th-order 115 Hz LR4 LFE low-pass subwoofer isolation.
@@ -1078,6 +1083,18 @@ export class StreamingMatrixUpmix51 {
   private vPwrS = 0;
   private vPwrCross = 0;
   private smoothedVocalCorr = 0;
+  private lowPwrL = 0;
+  private lowPwrR = 0;
+  private lowPwrM = 0;
+  private lowPwrS = 0;
+  private lowPwrCross = 0;
+  private smoothedLowCorr = 0;
+  private airPwrL = 0;
+  private airPwrR = 0;
+  private airPwrM = 0;
+  private airPwrS = 0;
+  private airPwrCross = 0;
+  private smoothedAirCorr = 0;
   private smoothedSurrCancel = 0;
 
   private tapDirectSL = 0;
@@ -1092,7 +1109,11 @@ export class StreamingMatrixUpmix51 {
   private readonly ringLenSR: number;
   private idxSR = 0;
 
-  private centerAmt = 1.04;
+  private centerAmt = 0.78;
+  private centerLowAmt = 0.85;
+  private centerAirAmt = 0.72;
+  private lowCenterCancel = 0.36;
+  private airCenterCancel = 0.44;
   private vocalCancel = 0.96;
   private stereoWidthBoost = 0.14;
   private frontBeatAirGain = 1.0;
@@ -1141,8 +1162,8 @@ export class StreamingMatrixUpmix51 {
 
     this.pwrSmooth = Math.exp(-1 / (sampleRate * 0.028));
     this.pwrAlpha = 1 - this.pwrSmooth;
-    this.corrAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.00008));
-    this.corrReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.040));
+    this.corrAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.002));
+    this.corrReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.045));
 
     this.tapDiffSL = Math.max(2, Math.round(sampleRate * 0.026));
     this.tapDiffSR = Math.max(2, Math.round(sampleRate * 0.031));
@@ -1158,7 +1179,11 @@ export class StreamingMatrixUpmix51 {
     this.profile = profile;
     const dt = 1 / this.sampleRate;
     if (profile === 'direct-discrete') {
-      this.centerAmt = 1.02;
+      this.centerAmt = 0.82;
+      this.centerLowAmt = 0.90;
+      this.centerAirAmt = 0.78;
+      this.lowCenterCancel = 0.42;
+      this.airCenterCancel = 0.50;
       this.vocalCancel = 0.98;
       this.stereoWidthBoost = 0.10;
       this.frontBeatAirGain = 1.0;
@@ -1172,7 +1197,11 @@ export class StreamingMatrixUpmix51 {
       const rcLp = 1 / (2 * Math.PI * 12000);
       this.alphaSurLp = dt / (rcLp + dt);
     } else if (profile === 'ambient-hall') {
-      this.centerAmt = 0.90;
+      this.centerAmt = 0.74;
+      this.centerLowAmt = 0.78;
+      this.centerAirAmt = 0.68;
+      this.lowCenterCancel = 0.28;
+      this.airCenterCancel = 0.36;
       this.vocalCancel = 0.90;
       this.stereoWidthBoost = 0.18;
       this.frontBeatAirGain = 0.94;
@@ -1187,7 +1216,11 @@ export class StreamingMatrixUpmix51 {
       this.alphaSurLp = dt / (rcLp + dt);
     } else {
       // 'cinema-pro'
-      this.centerAmt = 0.96;
+      this.centerAmt = 0.78;
+      this.centerLowAmt = 0.85;
+      this.centerAirAmt = 0.72;
+      this.lowCenterCancel = 0.36;
+      this.airCenterCancel = 0.44;
       this.vocalCancel = 0.96;
       this.stereoWidthBoost = 0.14;
       this.frontBeatAirGain = 0.98;
@@ -1295,6 +1328,18 @@ export class StreamingMatrixUpmix51 {
     let vPwrS = this.vPwrS;
     let vPwrCross = this.vPwrCross;
     let smoothedVocalCorr = this.smoothedVocalCorr;
+    let lowPwrL = this.lowPwrL;
+    let lowPwrR = this.lowPwrR;
+    let lowPwrM = this.lowPwrM;
+    let lowPwrS = this.lowPwrS;
+    let lowPwrCross = this.lowPwrCross;
+    let smoothedLowCorr = this.smoothedLowCorr;
+    let airPwrL = this.airPwrL;
+    let airPwrR = this.airPwrR;
+    let airPwrM = this.airPwrM;
+    let airPwrS = this.airPwrS;
+    let airPwrCross = this.airPwrCross;
+    let smoothedAirCorr = this.smoothedAirCorr;
     let smoothedSurrCancel = this.smoothedSurrCancel;
 
     const alphaSurHp = this.alphaSurHp;
@@ -1321,6 +1366,10 @@ export class StreamingMatrixUpmix51 {
     let iSR = this.idxSR;
 
     const centerAmt = this.centerAmt;
+    const centerLowAmt = this.centerLowAmt;
+    const centerAirAmt = this.centerAirAmt;
+    const lowCenterCancel = this.lowCenterCancel;
+    const airCenterCancel = this.airCenterCancel;
     const lfeBoost = this.lfeBoost;
     const tgtGFL = this.tgtGFL;
     const tgtGFR = this.tgtGFR;
@@ -1374,16 +1423,17 @@ export class StreamingMatrixUpmix51 {
       const pwrM = 0.25 * (pwrL + pwrR + twoCross);
       const pwrS = 0.25 * (pwrL + pwrR - twoCross);
 
+      const wasSilent = vPwrL + vPwrR < 1e-6;
       vPwrL = vPwrL * ps + lVocal * lVocal * pa;
       vPwrR = vPwrR * ps + rVocal * rVocal * pa;
       vPwrM = vPwrM * ps + vMid * vMid * pa;
       vPwrS = vPwrS * ps + vSide * vSide * pa;
       vPwrCross = vPwrCross * ps + lVocal * rVocal * pa;
 
-      const vTotalPwr = vPwrL + vPwrR + 1e-7;
+      const vTotalPwr = vPwrL + vPwrR + 1e-10;
       const rawVCorr = (2 * vPwrCross) / vTotalPwr;
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
-      const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-7);
+      const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-10);
 
       let targetVocalCorr = 0;
       if (vCorrNorm > 0.06 && vMsRatio > 0.04) {
@@ -1393,9 +1443,69 @@ export class StreamingMatrixUpmix51 {
         const vEst = powEst * msNorm;
         targetVocalCorr = vEst < 1 ? vEst : 1;
       }
-      smoothedVocalCorr +=
-        (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? cAtk : cRel);
+      if (wasSilent) {
+        smoothedVocalCorr = targetVocalCorr;
+      } else {
+        smoothedVocalCorr +=
+          (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? cAtk : cRel);
+      }
       const vocalCenterCorr = smoothedVocalCorr;
+
+      // Full-range low-band (65–175 Hz kick/beat punch) correlation tracking for Center
+      const lowMid = (lLow + rLow) * 0.5;
+      const lowSide = (lLow - rLow) * 0.5;
+      const lowWasSilent = lowPwrL + lowPwrR < 1e-6;
+      lowPwrL = lowPwrL * ps + lLow * lLow * pa;
+      lowPwrR = lowPwrR * ps + rLow * rLow * pa;
+      lowPwrM = lowPwrM * ps + lowMid * lowMid * pa;
+      lowPwrS = lowPwrS * ps + lowSide * lowSide * pa;
+      lowPwrCross = lowPwrCross * ps + lLow * rLow * pa;
+      const lowTotalPwr = lowPwrL + lowPwrR + 1e-10;
+      const rawLowCorr = (2 * lowPwrCross) / lowTotalPwr;
+      const lowCorrNorm = rawLowCorr > 1 ? 1 : rawLowCorr < -1 ? -1 : rawLowCorr;
+      const lowMsRatio = (lowPwrM - lowPwrS) / (lowPwrM + lowPwrS + 1e-10);
+      let targetLowCorr = 0;
+      if (lowCorrNorm > 0.08 && lowMsRatio > 0.06) {
+        const lcNorm = lowCorrNorm >= 0.56 ? 1 : (lowCorrNorm - 0.08) / 0.48;
+        const lmNorm = lowMsRatio >= 0.48 ? 1 : (lowMsRatio - 0.06) / 0.42;
+        const lEst = lcNorm * Math.sqrt(lcNorm) * lmNorm;
+        targetLowCorr = lEst < 1 ? lEst : 1;
+      }
+      if (lowWasSilent) {
+        smoothedLowCorr = targetLowCorr;
+      } else {
+        smoothedLowCorr +=
+          (targetLowCorr - smoothedLowCorr) * (targetLowCorr > smoothedLowCorr ? cAtk : cRel);
+      }
+      const lowCenterCorr = smoothedLowCorr;
+
+      // Full-range air-band (>5.5 kHz snare snap / hi-hat / vocal air) correlation tracking for Center
+      const airMid = (lAir + rAir) * 0.5;
+      const airSide = (lAir - rAir) * 0.5;
+      const airWasSilent = airPwrL + airPwrR < 1e-6;
+      airPwrL = airPwrL * ps + lAir * lAir * pa;
+      airPwrR = airPwrR * ps + rAir * rAir * pa;
+      airPwrM = airPwrM * ps + airMid * airMid * pa;
+      airPwrS = airPwrS * ps + airSide * airSide * pa;
+      airPwrCross = airPwrCross * ps + lAir * rAir * pa;
+      const airTotalPwr = airPwrL + airPwrR + 1e-10;
+      const rawAirCorr = (2 * airPwrCross) / airTotalPwr;
+      const airCorrNorm = rawAirCorr > 1 ? 1 : rawAirCorr < -1 ? -1 : rawAirCorr;
+      const airMsRatio = (airPwrM - airPwrS) / (airPwrM + airPwrS + 1e-10);
+      let targetAirCorr = 0;
+      if (airCorrNorm > 0.06 && airMsRatio > 0.04) {
+        const acNorm = airCorrNorm >= 0.56 ? 1 : (airCorrNorm - 0.06) / 0.5;
+        const amNorm = airMsRatio >= 0.48 ? 1 : (airMsRatio - 0.04) / 0.44;
+        const aEst = acNorm * Math.sqrt(acNorm) * amNorm;
+        targetAirCorr = aEst < 1 ? aEst : 1;
+      }
+      if (airWasSilent) {
+        smoothedAirCorr = targetAirCorr;
+      } else {
+        smoothedAirCorr +=
+          (targetAirCorr - smoothedAirCorr) * (targetAirCorr > smoothedAirCorr ? cAtk : cRel);
+      }
+      const airCenterCorr = smoothedAirCorr;
 
       const antiCorr = corrNorm < 0 ? (corrNorm < -1 ? 1 : -corrNorm) : 0;
       const rawSurrDom = (pwrS - pwrM) / (pwrM + pwrS + 1e-7);
@@ -1408,6 +1518,10 @@ export class StreamingMatrixUpmix51 {
       const surrCancel = smoothedSurrCancel;
 
       const extractedCenter = vMid * vocalCenterCorr;
+      const extractedLowCenter = lowMid * lowCenterCorr;
+      const extractedAirCenter = airMid * airCenterCorr;
+      const fullRangeCenter =
+        extractedCenter + extractedLowCenter * centerLowAmt + extractedAirCenter * centerAirAmt;
 
       const diffLR = vPwrL - vPwrR;
       const absDiffLR = diffLR < 0 ? -diffLR : diffLR;
@@ -1415,18 +1529,20 @@ export class StreamingMatrixUpmix51 {
       const stereoOverlap = rawOverlap > 0 ? rawOverlap : 0;
       const sideMusicBoost = vSide * stereoWidthBoost * stereoOverlap * (1 - antiCorr);
       const surrAtten = surrCancel * antiPhaseMask;
-      const lowSide = (lLow - rLow) * 0.5;
-      const airSide = (lAir - rAir) * 0.5;
 
       const centerCut = extractedCenter * vocalCancel;
+      const lowCenterCut = extractedLowCenter * lowCenterCancel;
+      const airCenterCut = extractedAirCenter * airCenterCancel;
       const vSideAtten = vSide * surrAtten;
       const frontVocalL = lVocal - centerCut + sideMusicBoost - vSideAtten;
       const frontVocalR = rVocal - centerCut - sideMusicBoost + vSideAtten;
 
       const lowSideAtten = lowSide * surrAtten;
       const airSideAtten = airSide * surrAtten;
-      const frontBeatAirL = (lLow - lowSideAtten + (lAir - airSideAtten)) * frontBeatAirGain;
-      const frontBeatAirR = (rLow + lowSideAtten + (rAir + airSideAtten)) * frontBeatAirGain;
+      const frontBeatAirL =
+        (lLow - lowCenterCut - lowSideAtten + (lAir - airCenterCut - airSideAtten)) * frontBeatAirGain;
+      const frontBeatAirR =
+        (rLow - lowCenterCut + lowSideAtten + (rAir - airCenterCut + airSideAtten)) * frontBeatAirGain;
 
       const frontL = frontBeatAirL + frontVocalL;
       const frontR = frontBeatAirR + frontVocalR;
@@ -1443,9 +1559,8 @@ export class StreamingMatrixUpmix51 {
       const panSupL = asymL * Math.sqrt(asymL);
       const panSupR = asymR * Math.sqrt(asymR);
 
-      const airMidCenter = (lAir + rAir) * 0.5 * vocalCenterCorr;
-      const lDiffSurr = lVocal - extractedCenter + (lAir - airMidCenter) * airSurrWeight;
-      const rDiffSurr = rVocal - extractedCenter + (rAir - airMidCenter) * airSurrWeight;
+      const lDiffSurr = lVocal - extractedCenter + (lAir - extractedAirCenter) * airSurrWeight;
+      const rDiffSurr = rVocal - extractedCenter + (rAir - extractedAirCenter) * airSurrWeight;
 
       const vSideRatio = vPwrS / (vPwrM + vPwrS + 1e-7);
       const surrSteerRaw = 0.68 + antiCorr * 0.32 + (vSideRatio > 1 ? 1 : vSideRatio) * 0.25;
@@ -1508,7 +1623,7 @@ export class StreamingMatrixUpmix51 {
 
       const o0 = frontL * curGFL;
       const o1 = frontR * curGFR;
-      const o2 = extractedCenter * (centerAmt * curGC);
+      const o2 = fullRangeCenter * (centerAmt * curGC);
       const o3 = yLfe * (lfeBoost * curGLFE);
       const o4 = surroundOutSL * curGSL;
       const o5 = surroundOutSR * curGSR;
@@ -1571,6 +1686,18 @@ export class StreamingMatrixUpmix51 {
     this.vPwrS = vPwrS;
     this.vPwrCross = vPwrCross;
     this.smoothedVocalCorr = smoothedVocalCorr;
+    this.lowPwrL = lowPwrL;
+    this.lowPwrR = lowPwrR;
+    this.lowPwrM = lowPwrM;
+    this.lowPwrS = lowPwrS;
+    this.lowPwrCross = lowPwrCross;
+    this.smoothedLowCorr = smoothedLowCorr;
+    this.airPwrL = airPwrL;
+    this.airPwrR = airPwrR;
+    this.airPwrM = airPwrM;
+    this.airPwrS = airPwrS;
+    this.airPwrCross = airPwrCross;
+    this.smoothedAirCorr = smoothedAirCorr;
     this.smoothedSurrCancel = smoothedSurrCancel;
 
     this.slHpPrevX = slHpPrevX;
@@ -1620,6 +1747,18 @@ export class StreamingMatrixUpmix51 {
     let vPwrS = this.vPwrS;
     let vPwrCross = this.vPwrCross;
     let smoothedVocalCorr = this.smoothedVocalCorr;
+    let lowPwrL = this.lowPwrL;
+    let lowPwrR = this.lowPwrR;
+    let lowPwrM = this.lowPwrM;
+    let lowPwrS = this.lowPwrS;
+    let lowPwrCross = this.lowPwrCross;
+    let smoothedLowCorr = this.smoothedLowCorr;
+    let airPwrL = this.airPwrL;
+    let airPwrR = this.airPwrR;
+    let airPwrM = this.airPwrM;
+    let airPwrS = this.airPwrS;
+    let airPwrCross = this.airPwrCross;
+    let smoothedAirCorr = this.smoothedAirCorr;
     let smoothedSurrCancel = this.smoothedSurrCancel;
 
     const alphaSurHp = this.alphaSurHp;
@@ -1646,6 +1785,10 @@ export class StreamingMatrixUpmix51 {
     let iSR = this.idxSR;
 
     const centerAmt = this.centerAmt;
+    const centerLowAmt = this.centerLowAmt;
+    const centerAirAmt = this.centerAirAmt;
+    const lowCenterCancel = this.lowCenterCancel;
+    const airCenterCancel = this.airCenterCancel;
     const lfeBoost = this.lfeBoost;
     const tgtGFL = this.tgtGFL;
     const tgtGFR = this.tgtGFR;
@@ -1696,16 +1839,17 @@ export class StreamingMatrixUpmix51 {
       const pwrM = 0.25 * (pwrL + pwrR + twoCross);
       const pwrS = 0.25 * (pwrL + pwrR - twoCross);
 
+      const wasSilent = vPwrL + vPwrR < 1e-6;
       vPwrL = vPwrL * ps + lVocal * lVocal * pa;
       vPwrR = vPwrR * ps + rVocal * rVocal * pa;
       vPwrM = vPwrM * ps + vMid * vMid * pa;
       vPwrS = vPwrS * ps + vSide * vSide * pa;
       vPwrCross = vPwrCross * ps + lVocal * rVocal * pa;
 
-      const vTotalPwr = vPwrL + vPwrR + 1e-7;
+      const vTotalPwr = vPwrL + vPwrR + 1e-10;
       const rawVCorr = (2 * vPwrCross) / vTotalPwr;
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
-      const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-7);
+      const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-10);
 
       let targetVocalCorr = 0;
       if (vCorrNorm > 0.06 && vMsRatio > 0.04) {
@@ -1715,9 +1859,69 @@ export class StreamingMatrixUpmix51 {
         const vEst = powEst * msNorm;
         targetVocalCorr = vEst < 1 ? vEst : 1;
       }
-      smoothedVocalCorr +=
-        (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? cAtk : cRel);
+      if (wasSilent) {
+        smoothedVocalCorr = targetVocalCorr;
+      } else {
+        smoothedVocalCorr +=
+          (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? cAtk : cRel);
+      }
       const vocalCenterCorr = smoothedVocalCorr;
+
+      // Full-range low-band (65–175 Hz kick/beat punch) correlation tracking for Center
+      const lowMid = (lLow + rLow) * 0.5;
+      const lowSide = (lLow - rLow) * 0.5;
+      const lowWasSilent = lowPwrL + lowPwrR < 1e-6;
+      lowPwrL = lowPwrL * ps + lLow * lLow * pa;
+      lowPwrR = lowPwrR * ps + rLow * rLow * pa;
+      lowPwrM = lowPwrM * ps + lowMid * lowMid * pa;
+      lowPwrS = lowPwrS * ps + lowSide * lowSide * pa;
+      lowPwrCross = lowPwrCross * ps + lLow * rLow * pa;
+      const lowTotalPwr = lowPwrL + lowPwrR + 1e-10;
+      const rawLowCorr = (2 * lowPwrCross) / lowTotalPwr;
+      const lowCorrNorm = rawLowCorr > 1 ? 1 : rawLowCorr < -1 ? -1 : rawLowCorr;
+      const lowMsRatio = (lowPwrM - lowPwrS) / (lowPwrM + lowPwrS + 1e-10);
+      let targetLowCorr = 0;
+      if (lowCorrNorm > 0.08 && lowMsRatio > 0.06) {
+        const lcNorm = lowCorrNorm >= 0.56 ? 1 : (lowCorrNorm - 0.08) / 0.48;
+        const lmNorm = lowMsRatio >= 0.48 ? 1 : (lowMsRatio - 0.06) / 0.42;
+        const lEst = lcNorm * Math.sqrt(lcNorm) * lmNorm;
+        targetLowCorr = lEst < 1 ? lEst : 1;
+      }
+      if (lowWasSilent) {
+        smoothedLowCorr = targetLowCorr;
+      } else {
+        smoothedLowCorr +=
+          (targetLowCorr - smoothedLowCorr) * (targetLowCorr > smoothedLowCorr ? cAtk : cRel);
+      }
+      const lowCenterCorr = smoothedLowCorr;
+
+      // Full-range air-band (>5.5 kHz snare snap / hi-hat / vocal air) correlation tracking for Center
+      const airMid = (lAir + rAir) * 0.5;
+      const airSide = (lAir - rAir) * 0.5;
+      const airWasSilent = airPwrL + airPwrR < 1e-6;
+      airPwrL = airPwrL * ps + lAir * lAir * pa;
+      airPwrR = airPwrR * ps + rAir * rAir * pa;
+      airPwrM = airPwrM * ps + airMid * airMid * pa;
+      airPwrS = airPwrS * ps + airSide * airSide * pa;
+      airPwrCross = airPwrCross * ps + lAir * rAir * pa;
+      const airTotalPwr = airPwrL + airPwrR + 1e-10;
+      const rawAirCorr = (2 * airPwrCross) / airTotalPwr;
+      const airCorrNorm = rawAirCorr > 1 ? 1 : rawAirCorr < -1 ? -1 : rawAirCorr;
+      const airMsRatio = (airPwrM - airPwrS) / (airPwrM + airPwrS + 1e-10);
+      let targetAirCorr = 0;
+      if (airCorrNorm > 0.06 && airMsRatio > 0.04) {
+        const acNorm = airCorrNorm >= 0.56 ? 1 : (airCorrNorm - 0.06) / 0.5;
+        const amNorm = airMsRatio >= 0.48 ? 1 : (airMsRatio - 0.04) / 0.44;
+        const aEst = acNorm * Math.sqrt(acNorm) * amNorm;
+        targetAirCorr = aEst < 1 ? aEst : 1;
+      }
+      if (airWasSilent) {
+        smoothedAirCorr = targetAirCorr;
+      } else {
+        smoothedAirCorr +=
+          (targetAirCorr - smoothedAirCorr) * (targetAirCorr > smoothedAirCorr ? cAtk : cRel);
+      }
+      const airCenterCorr = smoothedAirCorr;
 
       const antiCorr = corrNorm < 0 ? (corrNorm < -1 ? 1 : -corrNorm) : 0;
       const rawSurrDom = (pwrS - pwrM) / (pwrM + pwrS + 1e-7);
@@ -1730,6 +1934,10 @@ export class StreamingMatrixUpmix51 {
       const surrCancel = smoothedSurrCancel;
 
       const extractedCenter = vMid * vocalCenterCorr;
+      const extractedLowCenter = lowMid * lowCenterCorr;
+      const extractedAirCenter = airMid * airCenterCorr;
+      const fullRangeCenter =
+        extractedCenter + extractedLowCenter * centerLowAmt + extractedAirCenter * centerAirAmt;
 
       const diffLR = vPwrL - vPwrR;
       const absDiffLR = diffLR < 0 ? -diffLR : diffLR;
@@ -1737,18 +1945,20 @@ export class StreamingMatrixUpmix51 {
       const stereoOverlap = rawOverlap > 0 ? rawOverlap : 0;
       const sideMusicBoost = vSide * stereoWidthBoost * stereoOverlap * (1 - antiCorr);
       const surrAtten = surrCancel * antiPhaseMask;
-      const lowSide = (lLow - rLow) * 0.5;
-      const airSide = (lAir - rAir) * 0.5;
 
       const centerCut = extractedCenter * vocalCancel;
+      const lowCenterCut = extractedLowCenter * lowCenterCancel;
+      const airCenterCut = extractedAirCenter * airCenterCancel;
       const vSideAtten = vSide * surrAtten;
       const frontVocalL = lVocal - centerCut + sideMusicBoost - vSideAtten;
       const frontVocalR = rVocal - centerCut - sideMusicBoost + vSideAtten;
 
       const lowSideAtten = lowSide * surrAtten;
       const airSideAtten = airSide * surrAtten;
-      const frontBeatAirL = (lLow - lowSideAtten + (lAir - airSideAtten)) * frontBeatAirGain;
-      const frontBeatAirR = (rLow + lowSideAtten + (rAir + airSideAtten)) * frontBeatAirGain;
+      const frontBeatAirL =
+        (lLow - lowCenterCut - lowSideAtten + (lAir - airCenterCut - airSideAtten)) * frontBeatAirGain;
+      const frontBeatAirR =
+        (rLow - lowCenterCut + lowSideAtten + (rAir - airCenterCut + airSideAtten)) * frontBeatAirGain;
 
       const frontL = frontBeatAirL + frontVocalL;
       const frontR = frontBeatAirR + frontVocalR;
@@ -1764,9 +1974,8 @@ export class StreamingMatrixUpmix51 {
       const panSupL = asymL * Math.sqrt(asymL);
       const panSupR = asymR * Math.sqrt(asymR);
 
-      const airMidCenter = (lAir + rAir) * 0.5 * vocalCenterCorr;
-      const lDiffSurr = lVocal - extractedCenter + (lAir - airMidCenter) * airSurrWeight;
-      const rDiffSurr = rVocal - extractedCenter + (rAir - airMidCenter) * airSurrWeight;
+      const lDiffSurr = lVocal - extractedCenter + (lAir - extractedAirCenter) * airSurrWeight;
+      const rDiffSurr = rVocal - extractedCenter + (rAir - extractedAirCenter) * airSurrWeight;
 
       const vSideRatio = vPwrS / (vPwrM + vPwrS + 1e-7);
       const surrSteerRaw = 0.68 + antiCorr * 0.32 + (vSideRatio > 1 ? 1 : vSideRatio) * 0.25;
@@ -1829,7 +2038,7 @@ export class StreamingMatrixUpmix51 {
 
       const o0 = frontL * curGFL;
       const o1 = frontR * curGFR;
-      const o2 = extractedCenter * (centerAmt * curGC);
+      const o2 = fullRangeCenter * (centerAmt * curGC);
       const o3 = yLfe * (lfeBoost * curGLFE);
       const o4 = surroundOutSL * curGSL;
       const o5 = surroundOutSR * curGSR;
@@ -1859,6 +2068,18 @@ export class StreamingMatrixUpmix51 {
     this.vPwrS = vPwrS;
     this.vPwrCross = vPwrCross;
     this.smoothedVocalCorr = smoothedVocalCorr;
+    this.lowPwrL = lowPwrL;
+    this.lowPwrR = lowPwrR;
+    this.lowPwrM = lowPwrM;
+    this.lowPwrS = lowPwrS;
+    this.lowPwrCross = lowPwrCross;
+    this.smoothedLowCorr = smoothedLowCorr;
+    this.airPwrL = airPwrL;
+    this.airPwrR = airPwrR;
+    this.airPwrM = airPwrM;
+    this.airPwrS = airPwrS;
+    this.airPwrCross = airPwrCross;
+    this.smoothedAirCorr = smoothedAirCorr;
     this.smoothedSurrCancel = smoothedSurrCancel;
 
     this.slHpPrevX = slHpPrevX;
@@ -2968,3 +3189,485 @@ export function encodeStereo8dBinauralToWav(
     totalAvailable > maxFrames,
   );
 }
+
+/**
+ * True Discrete 6-Channel 5.1 Rotating 8D Processor (for DVD Players & Home Theaters).
+ *
+ * Unlike headphone-only 2-channel binaural 8D, this processor routes a real 6-channel
+ * Dolby Digital 5.1 soundfield:
+ * - Pure 4th-order Butterworth 115 Hz LR4 low-pass feeds grounded sub-bass steadily to LFE.
+ * - Full-range main audio (65 Hz+ punch, vocals, and crisp highs) orbits clockwise across all
+ *   5 physical room speakers (C -> FR -> SR -> SL -> FL -> C) using C1-continuous,
+ *   equal-time, constant-power sine/cosine panning (gA^2 + gB^2 === 1.0 everywhere).
+ * - Honors live 6-channel mixer gains, mutes, solos, and dynamic orbit speed updates.
+ */
+export class Streaming51Rotating8D {
+  private readonly sampleRate: number;
+  private orbitPeriodSec: number;
+  private phaseInc: number;
+  private phase = 0;
+
+  private tgtGFL: number;
+  private tgtGFR: number;
+  private tgtGC: number;
+  private tgtGLFE: number;
+  private tgtGSL: number;
+  private tgtGSR: number;
+
+  private curGFL: number;
+  private curGFR: number;
+  private curGC: number;
+  private curGLFE: number;
+  private curGSL: number;
+  private curGSR: number;
+  private readonly gainSmoothAlpha: number;
+
+  private readonly lfeC: BiquadCoeffs;
+  private readonly hpSubC: BiquadCoeffs;
+  // 4 biquads * 4 doubles [x1, x2, y1, y2]: [0..3] lfe1, [4..7] lfe2, [8..11] hp1, [12..15] hp2
+  private readonly fltState = new Float64Array(16);
+  private readonly bufLfe = new Float64Array(BLOCK_FRAMES);
+  private readonly bufMain = new Float64Array(BLOCK_FRAMES);
+  private readonly scratchInL = new Float32Array(BLOCK_FRAMES);
+  private readonly scratchInR = new Float32Array(BLOCK_FRAMES);
+
+  private readonly lfeBoost = 0.96;
+  private readonly ambientFloor = 0.08;
+
+  constructor(
+    gains: Record<ChannelId, number>,
+    orbitPeriodSec = 8.0,
+    sampleRate = 48000,
+  ) {
+    this.sampleRate = sampleRate;
+    this.orbitPeriodSec = Math.max(2.0, orbitPeriodSec);
+    this.phaseInc = 1 / (this.sampleRate * this.orbitPeriodSec);
+
+    this.tgtGFL = gains.FL;
+    this.tgtGFR = gains.FR;
+    this.tgtGC = gains.C;
+    this.tgtGLFE = gains.LFE;
+    this.tgtGSL = gains.SL;
+    this.tgtGSR = gains.SR;
+
+    this.curGFL = gains.FL;
+    this.curGFR = gains.FR;
+    this.curGC = gains.C;
+    this.curGLFE = gains.LFE;
+    this.curGSL = gains.SL;
+    this.curGSR = gains.SR;
+
+    this.gainSmoothAlpha = 1 - Math.exp(-1 / (sampleRate * 0.015));
+    this.lfeC = createButterworthLpfCoeffs(115, sampleRate);
+    this.hpSubC = createButterworthHpfCoeffs(65, sampleRate);
+  }
+
+  setMixConfig(gains: Record<ChannelId, number>, orbitPeriodSec?: number): void {
+    this.tgtGFL = gains.FL;
+    this.tgtGFR = gains.FR;
+    this.tgtGC = gains.C;
+    this.tgtGLFE = gains.LFE;
+    this.tgtGSL = gains.SL;
+    this.tgtGSR = gains.SR;
+    if (orbitPeriodSec !== undefined && Number.isFinite(orbitPeriodSec)) {
+      this.orbitPeriodSec = Math.max(2.0, orbitPeriodSec);
+      this.phaseInc = 1 / (this.sampleRate * this.orbitPeriodSec);
+    }
+  }
+
+  getPhase(): number {
+    return this.phase;
+  }
+
+  private filterSubBlock(leftIn: Float32Array, rightIn: Float32Array, sOff: number, count: number): void {
+    const bLfe = this.bufLfe;
+    const bMain = this.bufMain;
+    for (let i = 0; i < count; i++) {
+      const m = (leftIn[sOff + i] + rightIn[sOff + i]) * 0.5;
+      bLfe[i] = m;
+      bMain[i] = m;
+    }
+    const fs = this.fltState;
+    const lfe = this.lfeC;
+    const hp = this.hpSubC;
+    biquadInPlace(bLfe, count, lfe.b0, lfe.b1, lfe.b2, lfe.a1, lfe.a2, fs, 0);
+    biquadInPlace(bLfe, count, lfe.b0, lfe.b1, lfe.b2, lfe.a1, lfe.a2, fs, 4);
+    biquadInPlace(bMain, count, hp.b0, hp.b1, hp.b2, hp.a1, hp.a2, fs, 8);
+    biquadInPlace(bMain, count, hp.b0, hp.b1, hp.b2, hp.a1, hp.a2, fs, 12);
+  }
+
+  /**
+   * Computes constant-power clockwise orbit weights for the 5 main speakers:
+   * seg 0: C -> FR, seg 1: FR -> SR, seg 2: SR -> SL, seg 3: SL -> FL, seg 4: FL -> C.
+   */
+  private mixSubBlockWav(
+    sOff: number,
+    count: number,
+    pcm16: Int16Array | null,
+    pcmStartIdx: number,
+    fallbackView: DataView | null,
+    fallbackByteOffset: number,
+    sumSq: Float64Array,
+    totalChunkFrames: number,
+    chunkFrameBase: number,
+    fadeStart: number,
+    fadeLen: number,
+    applyEndFade: boolean,
+  ): void {
+    const bLfe = this.bufLfe;
+    const bMain = this.bufMain;
+    const halfPi = Math.PI * 0.5;
+    const floor = this.ambientFloor;
+    const orbitScale = 1 - floor * 0.35;
+    const lfeBoost = this.lfeBoost;
+    const phaseInc = this.phaseInc;
+    let phase = this.phase;
+
+    const tgtGFL = this.tgtGFL;
+    const tgtGFR = this.tgtGFR;
+    const tgtGC = this.tgtGC;
+    const tgtGLFE = this.tgtGLFE;
+    const tgtGSL = this.tgtGSL;
+    const tgtGSR = this.tgtGSR;
+    let curGFL = this.curGFL;
+    let curGFR = this.curGFR;
+    let curGC = this.curGC;
+    let curGLFE = this.curGLFE;
+    let curGSL = this.curGSL;
+    let curGSR = this.curGSR;
+    const gAlpha = this.gainSmoothAlpha;
+
+    let pcmIdx = pcmStartIdx;
+    let byteOffset = fallbackByteOffset;
+    void sOff;
+
+    for (let k = 0; k < count; k++) {
+      const main = bMain[k];
+      const yLfe = bLfe[k];
+
+      const scaled = phase * 5;
+      const seg = scaled >= 5 ? 0 : Math.floor(scaled);
+      const u = scaled - seg;
+      const gA = Math.cos(u * halfPi) * orbitScale;
+      const gB = Math.sin(u * halfPi) * orbitScale;
+
+      let wFL = floor;
+      let wFR = floor;
+      let wC = floor;
+      let wSL = floor;
+      let wSR = floor;
+
+      if (seg === 0) {
+        wC += gA;
+        wFR += gB;
+      } else if (seg === 1) {
+        wFR += gA;
+        wSR += gB;
+      } else if (seg === 2) {
+        wSR += gA;
+        wSL += gB;
+      } else if (seg === 3) {
+        wSL += gA;
+        wFL += gB;
+      } else {
+        wFL += gA;
+        wC += gB;
+      }
+
+      phase += phaseInc;
+      if (phase >= 1) phase -= 1;
+
+      curGFL += (tgtGFL - curGFL) * gAlpha;
+      curGFR += (tgtGFR - curGFR) * gAlpha;
+      curGC += (tgtGC - curGC) * gAlpha;
+      curGLFE += (tgtGLFE - curGLFE) * gAlpha;
+      curGSL += (tgtGSL - curGSL) * gAlpha;
+      curGSR += (tgtGSR - curGSR) * gAlpha;
+
+      const o0 = main * wFL * curGFL;
+      const o1 = main * wFR * curGFR;
+      const o2 = main * wC * curGC;
+      const o3 = yLfe * (lfeBoost * curGLFE);
+      const o4 = main * wSL * curGSL;
+      const o5 = main * wSR * curGSR;
+
+      let fade = 1.0;
+      const fGlobal = chunkFrameBase + k;
+      if (applyEndFade && fGlobal >= fadeStart) {
+        const p = (totalChunkFrames - 1 - fGlobal) / fadeLen;
+        fade = p <= 0 ? 0 : p >= 1 ? 1 : p;
+      }
+
+      const s0 = softLimit95(o0) * fade;
+      const s1 = softLimit95(o1) * fade;
+      const s2 = softLimit95(o2) * fade;
+      const s3 = softLimit95(o3) * fade;
+      const s4 = softLimit95(o4) * fade;
+      const s5 = softLimit95(o5) * fade;
+
+      if ((fGlobal & 63) === 0) {
+        sumSq[0] += s0 * s0;
+        sumSq[1] += s1 * s1;
+        sumSq[2] += s2 * s2;
+        sumSq[3] += s3 * s3;
+        sumSq[4] += s4 * s4;
+        sumSq[5] += s5 * s5;
+      }
+
+      if (pcm16) {
+        pcm16[pcmIdx] = s0 <= -1 ? -32767 : s0 >= 1 ? 32767 : Math.round(s0 * 32767);
+        pcm16[pcmIdx + 1] = s1 <= -1 ? -32767 : s1 >= 1 ? 32767 : Math.round(s1 * 32767);
+        pcm16[pcmIdx + 2] = s2 <= -1 ? -32767 : s2 >= 1 ? 32767 : Math.round(s2 * 32767);
+        pcm16[pcmIdx + 3] = s3 <= -1 ? -32767 : s3 >= 1 ? 32767 : Math.round(s3 * 32767);
+        pcm16[pcmIdx + 4] = s4 <= -1 ? -32767 : s4 >= 1 ? 32767 : Math.round(s4 * 32767);
+        pcm16[pcmIdx + 5] = s5 <= -1 ? -32767 : s5 >= 1 ? 32767 : Math.round(s5 * 32767);
+        pcmIdx += 6;
+      } else if (fallbackView) {
+        fallbackView.setInt16(byteOffset, floatToPcm16(s0), true);
+        fallbackView.setInt16(byteOffset + 2, floatToPcm16(s1), true);
+        fallbackView.setInt16(byteOffset + 4, floatToPcm16(s2), true);
+        fallbackView.setInt16(byteOffset + 6, floatToPcm16(s3), true);
+        fallbackView.setInt16(byteOffset + 8, floatToPcm16(s4), true);
+        fallbackView.setInt16(byteOffset + 10, floatToPcm16(s5), true);
+        byteOffset += 12;
+      }
+    }
+
+    this.phase = phase;
+    this.curGFL = curGFL;
+    this.curGFR = curGFR;
+    this.curGC = curGC;
+    this.curGLFE = curGLFE;
+    this.curGSL = curGSL;
+    this.curGSR = curGSR;
+  }
+
+  private mixSubBlockFloat(
+    count: number,
+    flOut: Float32Array,
+    frOut: Float32Array,
+    cOut: Float32Array,
+    lfeOut: Float32Array,
+    slOut: Float32Array,
+    srOut: Float32Array,
+    writeOffset: number,
+  ): void {
+    const bLfe = this.bufLfe;
+    const bMain = this.bufMain;
+    const halfPi = Math.PI * 0.5;
+    const floor = this.ambientFloor;
+    const orbitScale = 1 - floor * 0.35;
+    const lfeBoost = this.lfeBoost;
+    const phaseInc = this.phaseInc;
+    let phase = this.phase;
+
+    const tgtGFL = this.tgtGFL;
+    const tgtGFR = this.tgtGFR;
+    const tgtGC = this.tgtGC;
+    const tgtGLFE = this.tgtGLFE;
+    const tgtGSL = this.tgtGSL;
+    const tgtGSR = this.tgtGSR;
+    let curGFL = this.curGFL;
+    let curGFR = this.curGFR;
+    let curGC = this.curGC;
+    let curGLFE = this.curGLFE;
+    let curGSL = this.curGSL;
+    let curGSR = this.curGSR;
+    const gAlpha = this.gainSmoothAlpha;
+
+    for (let k = 0; k < count; k++) {
+      const main = bMain[k];
+      const yLfe = bLfe[k];
+
+      const scaled = phase * 5;
+      const seg = scaled >= 5 ? 0 : Math.floor(scaled);
+      const u = scaled - seg;
+      const gA = Math.cos(u * halfPi) * orbitScale;
+      const gB = Math.sin(u * halfPi) * orbitScale;
+
+      let wFL = floor;
+      let wFR = floor;
+      let wC = floor;
+      let wSL = floor;
+      let wSR = floor;
+
+      if (seg === 0) {
+        wC += gA;
+        wFR += gB;
+      } else if (seg === 1) {
+        wFR += gA;
+        wSR += gB;
+      } else if (seg === 2) {
+        wSR += gA;
+        wSL += gB;
+      } else if (seg === 3) {
+        wSL += gA;
+        wFL += gB;
+      } else {
+        wFL += gA;
+        wC += gB;
+      }
+
+      phase += phaseInc;
+      if (phase >= 1) phase -= 1;
+
+      curGFL += (tgtGFL - curGFL) * gAlpha;
+      curGFR += (tgtGFR - curGFR) * gAlpha;
+      curGC += (tgtGC - curGC) * gAlpha;
+      curGLFE += (tgtGLFE - curGLFE) * gAlpha;
+      curGSL += (tgtGSL - curGSL) * gAlpha;
+      curGSR += (tgtGSR - curGSR) * gAlpha;
+
+      const outIdx = writeOffset + k;
+      flOut[outIdx] = softLimit95(main * wFL * curGFL);
+      frOut[outIdx] = softLimit95(main * wFR * curGFR);
+      cOut[outIdx] = softLimit95(main * wC * curGC);
+      lfeOut[outIdx] = softLimit95(yLfe * (lfeBoost * curGLFE));
+      slOut[outIdx] = softLimit95(main * wSL * curGSL);
+      srOut[outIdx] = softLimit95(main * wSR * curGSR);
+    }
+
+    this.phase = phase;
+    this.curGFL = curGFL;
+    this.curGFR = curGFR;
+    this.curGC = curGC;
+    this.curGLFE = curGLFE;
+    this.curGSL = curGSL;
+    this.curGSR = curGSR;
+  }
+
+  processStereoBlockToSixAndDownmix(
+    leftIn: Float32Array,
+    rightIn: Float32Array,
+    flOut: Float32Array,
+    frOut: Float32Array,
+    cOut: Float32Array,
+    lfeOut: Float32Array,
+    slOut: Float32Array,
+    srOut: Float32Array,
+    stereoOutL: Float32Array,
+    stereoOutR: Float32Array,
+    frameCount: number,
+  ): void {
+    for (let pos = 0; pos < frameCount; pos += BLOCK_FRAMES) {
+      const count = Math.min(BLOCK_FRAMES, frameCount - pos);
+      this.filterSubBlock(leftIn, rightIn, pos, count);
+      this.mixSubBlockFloat(count, flOut, frOut, cOut, lfeOut, slOut, srOut, pos);
+      downmixSixChannelsToStereo(flOut, frOut, cOut, lfeOut, slOut, srOut, stereoOutL, stereoOutR, count, pos);
+    }
+  }
+
+  processRangeToFloatArrays(
+    leftIn: Float32Array,
+    rightIn: Float32Array,
+    startFrame: number,
+    endFrame: number,
+    fl: Float32Array,
+    fr: Float32Array,
+    c: Float32Array,
+    lfe: Float32Array,
+    sl: Float32Array,
+    sr: Float32Array,
+  ): void {
+    for (let pos = startFrame; pos < endFrame; pos += BLOCK_FRAMES) {
+      const count = Math.min(BLOCK_FRAMES, endFrame - pos);
+      this.filterSubBlock(leftIn, rightIn, pos, count);
+      this.mixSubBlockFloat(count, fl, fr, c, lfe, sl, sr, pos);
+    }
+  }
+
+  processRangeToWavBytes(
+    leftIn: Float32Array,
+    rightIn: Float32Array,
+    startFrame: number,
+    endFrame: number,
+    sampleRate: number,
+    sumSq: Float64Array,
+    applyEndFade: boolean,
+  ): Uint8Array {
+    const numFrames = Math.max(0, endFrame - startFrame);
+    const buffer = new ArrayBuffer(68 + numFrames * 12);
+    const view = new DataView(buffer);
+    const dataOffset = writeSixChannelWavHeader(view, numFrames, sampleRate);
+    const pcm16 = dataOffset % 2 === 0 ? new Int16Array(buffer, dataOffset, numFrames * 6) : null;
+    const fadeLen = Math.max(1, Math.min(Math.round(sampleRate * 0.25), numFrames));
+    const fadeStart = numFrames - fadeLen;
+
+    for (let relPos = 0; relPos < numFrames; relPos += BLOCK_FRAMES) {
+      const count = Math.min(BLOCK_FRAMES, numFrames - relPos);
+      this.filterSubBlock(leftIn, rightIn, startFrame + relPos, count);
+      this.mixSubBlockWav(
+        relPos,
+        count,
+        pcm16,
+        relPos * 6,
+        view,
+        dataOffset + relPos * 12,
+        sumSq,
+        numFrames,
+        relPos,
+        fadeStart,
+        fadeLen,
+        applyEndFade,
+      );
+    }
+
+    return new Uint8Array(buffer);
+  }
+
+  processInterleavedInt16StereoToWavBytes(
+    pcm16In: Int16Array,
+    startFrame: number,
+    frameCount: number,
+    sampleRate: number,
+    sumSq: Float64Array,
+    applyEndFade: boolean,
+    prefixLeft?: Float32Array | null,
+    prefixRight?: Float32Array | null,
+  ): Uint8Array {
+    const prefixLen = prefixLeft && prefixRight ? Math.min(prefixLeft.length, prefixRight.length) : 0;
+    const numFrames = Math.max(0, prefixLen + frameCount);
+    const buffer = new ArrayBuffer(68 + numFrames * 12);
+    const view = new DataView(buffer);
+    const dataOffset = writeSixChannelWavHeader(view, numFrames, sampleRate);
+    const pcm16Out = dataOffset % 2 === 0 ? new Int16Array(buffer, dataOffset, numFrames * 6) : null;
+    const fadeLen = Math.max(1, Math.min(Math.round(sampleRate * 0.25), numFrames));
+    const fadeStart = numFrames - fadeLen;
+    const scratchL = this.scratchInL;
+    const scratchR = this.scratchInR;
+    const inv32768 = 1 / 32768;
+
+    for (let relPos = 0; relPos < numFrames; relPos += BLOCK_FRAMES) {
+      const count = Math.min(BLOCK_FRAMES, numFrames - relPos);
+      for (let k = 0; k < count; k++) {
+        const g = relPos + k;
+        if (g < prefixLen) {
+          scratchL[k] = prefixLeft![g];
+          scratchR[k] = prefixRight![g];
+        } else {
+          const sIdx = (startFrame + (g - prefixLen)) * 2;
+          scratchL[k] = pcm16In[sIdx] * inv32768;
+          scratchR[k] = pcm16In[sIdx + 1] * inv32768;
+        }
+      }
+      this.filterSubBlock(scratchL, scratchR, 0, count);
+      this.mixSubBlockWav(
+        relPos,
+        count,
+        pcm16Out,
+        relPos * 6,
+        view,
+        dataOffset + relPos * 12,
+        sumSq,
+        numFrames,
+        relPos,
+        fadeStart,
+        fadeLen,
+        applyEndFade,
+      );
+    }
+
+    return new Uint8Array(buffer);
+  }
+}
+

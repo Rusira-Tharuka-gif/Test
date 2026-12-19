@@ -10,7 +10,6 @@ import {
   Pause,
   Play,
   Share2,
-  Sparkles,
   UploadCloud,
   X,
 } from 'lucide-react';
@@ -34,6 +33,7 @@ import {
   isSupportedAudioFile,
   type TrackEnergyFrame,
 } from '../utils/channelMath';
+import { cancelChannelVoice, speakChannelName } from '../utils/channelVoice';
 import { convertAudioToAc3, warmupFfmpegEngine } from '../utils/ffmpegConverter';
 import {
   backgroundConversionManager,
@@ -58,17 +58,20 @@ import {
 import { AcousticStageMonitor, type StageActivityMode } from './AcousticStageMonitor';
 import { Spatial8DRadar } from './Spatial8DRadar';
 import { CreativeThinkingCard } from './CreativeThinkingCard';
+import { LiquidGlassButton, LiquidGlassLink } from './LiquidGlassButton';
 
 interface ConverterStudioProps {
   demoRequestKey?: number;
+  initialExportFormat?: ExportFormat;
   onReturnWelcome: () => void;
 }
 
-const FORMAT_OPTIONS: { value: ExportFormat; label: string; sub: string }[] = [
+const FORMAT_OPTIONS: { value: ExportFormat; label: string; sub: string; featured?: boolean }[] = [
   { value: 'ac3', label: 'AC3', sub: '5.1 Dolby' },
   { value: 'dts', label: 'DTS', sub: '5.1 768k' },
   { value: 'flac', label: 'FLAC', sub: '5.1 Lossless' },
-  { value: '8d-spatial', label: '8D Spatial', sub: '.mp3 / .wav' },
+  { value: '8d-spatial', label: '8D Headphone', sub: '.mp3 / .wav' },
+  { value: '8d-51-ac3', label: 'True 5.1 Rotating 8D', sub: 'AC3 · DVD & Home Theater Orbit', featured: true },
 ];
 
 const BITRATE_OPTIONS: { value: Ac3BitrateKbps; label: string }[] = [
@@ -107,6 +110,7 @@ const PHASE_LABELS: Record<ConversionPhase, string> = {
 
 export function ConverterStudio({
   demoRequestKey = 0,
+  initialExportFormat = 'ac3',
   onReturnWelcome,
 }: ConverterStudioProps) {
   const [channels, setChannels] = useState<ChannelConfig[]>(() =>
@@ -114,7 +118,7 @@ export function ConverterStudio({
   );
   const [selectedChannel, setSelectedChannel] = useState<ChannelId>('FL');
   const [activeSweepChannel, setActiveSweepChannel] = useState<ChannelId | null>(null);
-  const [exportFormat, setExportFormat] = useState<ExportFormat>('ac3');
+  const [exportFormat, setExportFormat] = useState<ExportFormat>(initialExportFormat);
   const [spatialContainer, setSpatialContainer] = useState<SpatialContainerFormat>('mp3');
   const [orbitPeriodSec, setOrbitPeriodSec] = useState<number>(8);
   const [orbitAngleDeg, setOrbitAngleDeg] = useState<number | null>(null);
@@ -124,6 +128,7 @@ export function ConverterStudio({
   const [sourceFile, setSourceFile] = useState<File | Blob | null>(null);
   const [trackMeta, setTrackMeta] = useState<AudioTrackMetadata | null>(null);
   const [isLoadingTrack, setIsLoadingTrack] = useState(false);
+  const [previewSupported, setPreviewSupported] = useState(true);
   const [loadingStatusText, setLoadingStatusText] = useState('Initializing audio stream...');
   const [emblemFailed, setEmblemFailed] = useState(false);
   const [energyProfile] = useState<TrackEnergyFrame[]>([]);
@@ -162,7 +167,6 @@ export function ConverterStudio({
   const conversionStartedAtRef = useRef<number>(0);
   const runtimeEnv = getRuntimeEnvironmentLabel();
 
-  // Initialize Web Audio Stage Player once
   useEffect(() => {
     const player = new StageAudioPlayer();
     player.setCallbacks(
@@ -199,6 +203,7 @@ export function ConverterStudio({
       if (toneTimerRef.current !== null) {
         window.clearTimeout(toneTimerRef.current);
       }
+      cancelChannelVoice();
       player.dispose();
       if (resultUrlRef.current) {
         URL.revokeObjectURL(resultUrlRef.current);
@@ -206,7 +211,10 @@ export function ConverterStudio({
     };
   }, []);
 
-  // Sync stage mix configuration & 8D binaural mode to live player
+  useEffect(() => {
+    setExportFormat(initialExportFormat);
+  }, [initialExportFormat]);
+
   useEffect(() => {
     playerRef.current?.updateMixConfig(channels, upmixProfile, exportFormat, orbitPeriodSec);
   }, [channels, upmixProfile, exportFormat, orbitPeriodSec]);
@@ -231,6 +239,7 @@ export function ConverterStudio({
         setDownloadStatus(null);
 
         setSourceFile(fileOrBlob);
+        setPreviewSupported(true);
         setTrackMeta({
           name,
           sizeBytes: fileOrBlob.size,
@@ -243,6 +252,7 @@ export function ConverterStudio({
 
         const streamInfo = await playerRef.current?.loadAudioFile(fileOrBlob, name);
         if (streamInfo) {
+          setPreviewSupported(streamInfo.previewSupported !== false);
           setTrackMeta({
             name,
             sizeBytes: fileOrBlob.size,
@@ -339,29 +349,55 @@ export function ConverterStudio({
   };
 
   const handleTriggerCalibrationTone = (id: ChannelId) => {
-    void playerRef.current?.playChannelCalibrationTone(id);
-    if (sweepTimerRef.current === null) {
+    if (sweepTimerRef.current !== null) {
+      window.clearTimeout(sweepTimerRef.current);
+      sweepTimerRef.current = null;
+    }
+    if (toneTimerRef.current !== null) {
+      window.clearTimeout(toneTimerRef.current);
+      toneTimerRef.current = null;
+    }
+
+    setActiveSweepChannel(id);
+    const clearGlow = () => {
       if (toneTimerRef.current !== null) {
         window.clearTimeout(toneTimerRef.current);
-      }
-      setActiveSweepChannel(id);
-      toneTimerRef.current = window.setTimeout(() => {
-        setActiveSweepChannel(null);
         toneTimerRef.current = null;
-      }, 380);
-    }
+      }
+      setActiveSweepChannel((curr) => (curr === id ? null : curr));
+    };
+
+    const spoke = speakChannelName(id, {
+      onEnd: () => {
+        toneTimerRef.current = window.setTimeout(clearGlow, 140);
+      },
+    });
+    // Fallback timer guarantees the glow clears cleanly even if speech events are suppressed
+    toneTimerRef.current = window.setTimeout(clearGlow, spoke ? 1800 : 850);
   };
 
   const handleRunSweep = () => {
     if (sweepTimerRef.current !== null) {
       window.clearTimeout(sweepTimerRef.current);
       sweepTimerRef.current = null;
+      cancelChannelVoice();
       setActiveSweepChannel(null);
       return;
+    }
+    if (toneTimerRef.current !== null) {
+      window.clearTimeout(toneTimerRef.current);
+      toneTimerRef.current = null;
     }
 
     const order: ChannelId[] = ['FL', 'C', 'FR', 'SR', 'SL', 'LFE'];
     let idx = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (sweepTimerRef.current !== null) {
+        window.clearTimeout(sweepTimerRef.current);
+      }
+      sweepTimerRef.current = window.setTimeout(step, delayMs);
+    };
 
     const step = () => {
       if (idx >= order.length) {
@@ -370,11 +406,21 @@ export function ConverterStudio({
         return;
       }
       const chId = order[idx];
+      idx += 1;
       setActiveSweepChannel(chId);
       setSelectedChannel(chId);
-      void playerRef.current?.playChannelCalibrationTone(chId);
-      idx += 1;
-      sweepTimerRef.current = window.setTimeout(step, 460);
+
+      let advanced = false;
+      const advanceOnce = (delayMs: number) => {
+        if (advanced) return;
+        advanced = true;
+        scheduleNext(delayMs);
+      };
+
+      const spoke = speakChannelName(chId, {
+        onEnd: () => advanceOnce(280),
+      });
+      scheduleNext(spoke ? 2200 : 900);
     };
 
     step();
@@ -385,6 +431,40 @@ export function ConverterStudio({
     setConversionLogs((prev) => [...prev.slice(-4), 'Cancelling conversion and releasing buffers...']);
     abortControllerRef.current.abort();
   };
+
+  const runReliableDownload = useCallback(
+    async (targetResult: ConversionResult, isAuto: boolean) => {
+      setDownloadStatus((prev) => ({
+        state: 'saving',
+        message: isAndroidNativeRuntime()
+          ? `Saving ${targetResult.outputFilename} to Android Downloads...`
+          : isAuto
+            ? `Starting download for ${targetResult.outputFilename}...`
+            : `Downloading ${targetResult.outputFilename}...`,
+        savedPath: prev?.savedPath,
+        nativeContentUri: prev?.nativeContentUri,
+        nativeShareUri: prev?.nativeShareUri,
+        canShare: prev?.canShare,
+        canOpen: prev?.canOpen,
+      }));
+
+      const outcome = await triggerReliableDownload(targetResult, {
+        isAuto,
+        spatialContainer,
+      });
+
+      setDownloadStatus({
+        state: outcome.status,
+        message: outcome.message,
+        savedPath: outcome.savedPath,
+        nativeContentUri: outcome.nativeContentUri,
+        nativeShareUri: outcome.nativeShareUri,
+        canShare: outcome.canShare,
+        canOpen: outcome.canOpen,
+      });
+    },
+    [spatialContainer],
+  );
 
   const handleConvert = async () => {
     if (!sourceFile || !trackMeta) {
@@ -414,7 +494,9 @@ export function ConverterStudio({
     const formatLabel =
       exportFormat === '8d-spatial'
         ? `8D Spatial (.${spatialContainer})`
-        : `5.1 ${exportFormat.toUpperCase()}`;
+        : exportFormat === '8d-51-ac3'
+          ? '5.1 8D Rotating AC3'
+          : `5.1 ${exportFormat.toUpperCase()}`;
 
     backgroundConversionManager.startJob({
       jobId,
@@ -503,40 +585,6 @@ export function ConverterStudio({
       }
     }
   };
-
-  const runReliableDownload = useCallback(
-    async (targetResult: ConversionResult, isAuto: boolean) => {
-      setDownloadStatus((prev) => ({
-        state: 'saving',
-        message: isAndroidNativeRuntime()
-          ? `Saving ${targetResult.outputFilename} to Android Downloads...`
-          : isAuto
-            ? `Starting download for ${targetResult.outputFilename}...`
-            : `Downloading ${targetResult.outputFilename}...`,
-        savedPath: prev?.savedPath,
-        nativeContentUri: prev?.nativeContentUri,
-        nativeShareUri: prev?.nativeShareUri,
-        canShare: prev?.canShare,
-        canOpen: prev?.canOpen,
-      }));
-
-      const outcome = await triggerReliableDownload(targetResult, {
-        isAuto,
-        spatialContainer,
-      });
-
-      setDownloadStatus({
-        state: outcome.status,
-        message: outcome.message,
-        savedPath: outcome.savedPath,
-        nativeContentUri: outcome.nativeContentUri,
-        nativeShareUri: outcome.nativeShareUri,
-        canShare: outcome.canShare,
-        canOpen: outcome.canOpen,
-      });
-    },
-    [spatialContainer],
-  );
 
   const handleManualDownload = useCallback(() => {
     if (!conversionResult) {
@@ -654,22 +702,15 @@ export function ConverterStudio({
 
   return (
     <div className="relative z-10 min-h-[100dvh] w-full max-w-full overflow-x-hidden flex flex-col" data-testid="converter-studio">
-      {/* Three-Zone Top Bar */}
-      <motion.header
-        initial={{ opacity: 0, y: -8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-        className="w-full border-b border-cyan-400/20 bg-[#07090E]/96"
-      >
-        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3 sm:gap-8 min-w-0">
-          <motion.button
+      {/* Translucent Frosted Studio Header */}
+      <header className="sticky top-0 z-30 w-full border-b border-white/12 bg-[#060d1c]/72 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-14 lg:h-16 flex items-center justify-between gap-4 sm:gap-8 min-w-0">
+          <button
             type="button"
-            whileHover={{ scale: 1.03 }}
-            whileTap={{ scale: 0.96 }}
             onClick={onReturnWelcome}
-            className="flex items-center gap-2.5 text-left cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-300 rounded-lg"
+            className="flex items-center gap-2.5 text-left cursor-pointer whitespace-nowrap shrink-0 min-h-[44px] focus-visible:outline-2 focus-visible:outline-sky-300 rounded-lg group"
           >
-            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg hardware-badge overflow-hidden shrink-0">
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg hardware-badge overflow-hidden shrink-0 shadow-[0_0_18px_rgba(139,92,246,0.34)] transition-transform duration-200 group-hover:scale-105">
               {!emblemFailed ? (
                 <img
                   src="/assets/aistudio/surround_x_emblem.png"
@@ -679,624 +720,647 @@ export function ConverterStudio({
                   className="w-full h-full object-cover"
                 />
               ) : (
-                <span className="font-display text-sm font-bold text-[#00F0FF]">X</span>
+                <span className="font-display text-sm font-bold text-sky-300">X</span>
               )}
             </span>
-            <span className="font-display text-lg font-semibold tracking-tight text-white">
-              Surround X
+            <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white">
+              Surround <span className="text-sky-300">X</span>
             </span>
-          </motion.button>
+          </button>
 
           <nav
             aria-label="Studio sections"
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300"
+            className="hidden md:flex items-center gap-7 text-sm font-medium text-indigo-100/80"
           >
             <a
               href="#source-deck"
-              className="relative py-1 hover:text-cyan-200 transition-colors duration-150 whitespace-nowrap shrink-0 after:absolute after:bottom-0 after:left-0 after:h-[1.5px] after:w-full after:bg-cyan-400 after:origin-left after:scale-x-0 after:transition-transform after:duration-200 hover:after:scale-x-100"
+              className="hover:text-sky-300 transition-colors duration-150 whitespace-nowrap shrink-0"
             >
-              Source Audio
-            </a>
-            <a
-              href="#encoding-rack"
-              className="relative py-1 hover:text-cyan-200 transition-colors duration-150 whitespace-nowrap shrink-0 after:absolute after:bottom-0 after:left-0 after:h-[1.5px] after:w-full after:bg-cyan-400 after:origin-left after:scale-x-0 after:transition-transform after:duration-200 hover:after:scale-x-100"
-            >
-              AC3 Encoding
+              Converter
             </a>
             <a
               href="#stage-monitor"
-              className="relative py-1 hover:text-cyan-200 transition-colors duration-150 whitespace-nowrap shrink-0 after:absolute after:bottom-0 after:left-0 after:h-[1.5px] after:w-full after:bg-cyan-400 after:origin-left after:scale-x-0 after:transition-transform after:duration-200 hover:after:scale-x-100"
+              className="hover:text-sky-300 transition-colors duration-150 whitespace-nowrap shrink-0"
             >
-              Stage Monitor
+              3D Stage
+            </a>
+            <a
+              href="#mixer-matrix"
+              className="hover:text-sky-300 transition-colors duration-150 whitespace-nowrap shrink-0"
+            >
+              6ch Mixer
             </a>
           </nav>
 
           <div className="flex items-center shrink-0">
-            <motion.button
-              type="button"
-              whileHover={{ y: -1.5 }}
-              whileTap={{ scale: 0.96 }}
+            <LiquidGlassButton
+              pill
+              variant="clear"
               onClick={() => void handleLoadDemoTrack()}
               disabled={isConverting}
-              className="hardware-btn px-3.5 sm:px-4 py-2 rounded-lg text-xs font-semibold text-cyan-100 hover:text-white disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-300"
+              className="px-4 py-2 min-h-[44px] lg:min-h-[38px] text-xs font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-sky-300"
             >
               Load Demo Track
-            </motion.button>
+            </LiquidGlassButton>
           </div>
         </div>
-      </motion.header>
+      </header>
 
-      {/* Main Studio Workspace */}
-      <main className="flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-5 min-w-0">
+      {/* Main Responsive Studio Website Workspace */}
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-10 lg:py-7 min-w-0">
+        {/* Console Title Row */}
         <motion.div
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.22, delay: 0.02, ease: [0.16, 1, 0.3, 1] }}
-          className="mb-4 flex flex-col sm:flex-row sm:items-end justify-between gap-2 min-w-0"
+          transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+          className="mb-5 flex flex-col sm:flex-row sm:items-end justify-between gap-2 min-w-0"
         >
           <div className="min-w-0">
-            <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white flex items-center gap-2">
-              <span>5.1 AC3 Mastering Console</span>
-              <span className="w-2 h-2 rounded-full bg-[#00F0FF] animate-badge-breathe shrink-0" aria-hidden="true" />
+            <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
+              {exportFormat === '8d-spatial'
+                ? '8D Binaural & 5.1 Mastering Console'
+                : exportFormat === '8d-51-ac3'
+                  ? '5.1 Rotating 8D Mastering Console'
+                  : '5.1 Surround Mastering Console'}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-300/85 mt-0.5">
-              Upload stereo or multichannel audio, calibrate the 6-channel stage, and encode to 48 kHz Dolby Digital AC3.
+            <p className="text-xs sm:text-sm text-indigo-200/75 mt-0.5">
+              Upload stereo or multichannel audio, calibrate every channel, and export 48 kHz surround or 8D audio.
             </p>
           </div>
         </motion.div>
 
-        <div className="studio-workspace-grid grid grid-cols-1 lg:grid-cols-12 gap-5 items-start w-full min-w-0">
-          {/* Left Column: Source Input, Audition & AC3 Encoding */}
-          <div className="studio-column lg:col-span-5 flex flex-col gap-4 w-full min-w-0">
-            {/* Source Audio Dropzone Card */}
-            <motion.section
+        {/* Unified Single-Page Website Layout: Converter + 3D Stage + 6-Channel Mixer */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start w-full min-w-0">
+          {/* Left Mastering Converter Column */}
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.34, delay: 0.04, ease: [0.16, 1, 0.3, 1] }}
+            className="flex lg:col-span-5 flex-col gap-5 w-full min-w-0"
+          >
+            {/* Section 1: Source Audio Deck */}
+            <section
               id="source-deck"
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.24, delay: 0.04, ease: [0.16, 1, 0.3, 1] }}
               aria-label="Source Audio Input"
-              className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 w-full min-w-0 overflow-hidden"
+              className="glass-panel scroll-mt-20 rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 w-full min-w-0"
             >
-              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 min-w-0">
-                <h2 className="font-display text-lg font-semibold text-white">Source Audio</h2>
-                <span className="text-[11px] sm:text-xs font-mono text-slate-300/80">
-                  MP3 · WAV · FLAC · AAC · OGG
-                </span>
-              </div>
-
-              <div
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setIsDragging(true);
-                }}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={handleDrop}
-                className={`group rounded-xl border border-dashed p-4 text-center transition-[transform,border-color,background-color] duration-180 ease-out ${
-                  isDragging
-                    ? 'border-[#00F0FF] bg-cyan-500/15 scale-[1.01] shadow-[0_0_24px_-6px_rgba(0,240,255,0.35)]'
-                    : 'border-cyan-400/25 bg-[#07090E]/65 hover:border-cyan-300/50 shadow-[inset_0_2px_8px_rgba(0,0,0,0.65)]'
-                }`}
-              >
-                <input
-                  ref={fileInputRef}
-                  id="audio-file-input"
-                  type="file"
-                  accept="audio/*,.mp3,.wav,.flac,.aac,.m4a,.ogg,.opus,.webm,.mp4,.mov,.mkv,.m4v"
-                  onChange={handleFileInputChange}
-                  className="hidden"
-                  tabIndex={-1}
-                />
-
-                <UploadCloud
-                  className={`w-6 h-6 text-cyan-300 mx-auto mb-1.5 transition-transform duration-300 ${
-                    isDragging ? 'scale-125 -translate-y-1 text-[#00F0FF]' : 'animate-float-gentle group-hover:scale-110'
-                  }`}
-                  aria-hidden="true"
-                />
-
-                <p className="text-xs sm:text-sm font-medium text-slate-100 mb-0.5">
-                  Drop an audio file here, or browse local storage
-                </p>
-                <p className="text-[11px] text-slate-400 mb-3">
-                  Instant streaming playback · Memory-safe 15 MB–250 MB+ WASM conversion
-                </p>
-
-                <div className="flex flex-wrap items-center justify-center gap-2.5">
-                  <motion.button
-                    type="button"
-                    whileHover={{ y: -1 }}
-                    whileTap={{ scale: 0.97 }}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="hardware-cta-primary inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[40px] rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-300"
-                  >
-                    <FileAudio className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Select Audio File</span>
-                  </motion.button>
-
-                  <motion.button
-                    type="button"
-                    whileHover={{ y: -1 }}
-                    whileTap={{ scale: 0.97 }}
-                    onClick={() => void handleLoadDemoTrack()}
-                    disabled={isConverting}
-                    className="hardware-btn inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 min-h-[40px] rounded-lg text-xs font-medium text-cyan-100 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-300"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-[#00F0FF]" aria-hidden="true" />
-                    <span>Use Demo Stereo WAV</span>
-                  </motion.button>
+                <div className="flex items-center justify-between gap-3 min-w-0">
+                  <h2 className="font-display text-base sm:text-lg font-semibold text-white">
+                    Source Audio
+                  </h2>
+                  <span className="text-xs font-mono text-indigo-200/75 truncate">
+                    MP3 · WAV · FLAC · AAC · OGG
+                  </span>
                 </div>
-              </div>
 
-              {/* Loaded Track Details & Live Stage Audition */}
-              <AnimatePresence mode="wait">
-                {trackMeta ? (
-                  <motion.div
-                    key={trackMeta.name}
-                    initial={{ opacity: 0, y: 8, scale: 0.985 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -5 }}
-                    transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-                    className={`glass-subpanel rounded-xl p-4 flex flex-col gap-3 ${
-                      isPlaying ? 'border-cyan-400/50 shadow-[0_0_22px_-10px_rgba(0,240,255,0.35)]' : ''
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDragging(true);
+                  }}
+                  onDragLeave={() => setIsDragging(false)}
+                  onDrop={handleDrop}
+                  className={`rounded-xl border border-dashed p-4 text-center transition-all duration-200 ${
+                    isDragging
+                      ? 'border-violet-400 bg-violet-500/18 scale-[1.01] shadow-[0_0_26px_rgba(139,92,246,0.28)]'
+                      : 'border-indigo-400/28 bg-[#080b1c]/78 hover:border-violet-400/60 hover:bg-[#0e1230]/85'
+                  }`}
+                >
+                  <input
+                    ref={fileInputRef}
+                    id="audio-file-input"
+                    type="file"
+                    accept="audio/*,.mp3,.wav,.flac,.aac,.m4a,.ogg,.opus,.webm,.mp4,.mov,.mkv,.m4v"
+                    onChange={handleFileInputChange}
+                    className="hidden"
+                    tabIndex={-1}
+                  />
+
+                  <UploadCloud
+                    className={`w-6 h-6 text-sky-300 mx-auto mb-2 animate-float-slow transition-transform duration-300 ${
+                      isDragging ? 'scale-110 -translate-y-0.5 text-violet-300' : ''
                     }`}
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 min-w-0">
-                          {isPlaying && (
-                            <span className="inline-flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
-                              <span className="w-[2.5px] h-full rounded-full bg-[#00F0FF] animate-eq-bar-1" />
-                              <span className="w-[2.5px] h-full rounded-full bg-emerald-300 animate-eq-bar-2" />
-                              <span className="w-[2.5px] h-full rounded-full bg-cyan-300 animate-eq-bar-3" />
+                    aria-hidden="true"
+                  />
+                  <p className="text-xs sm:text-sm font-medium text-slate-100">
+                    Drop an audio file here, or browse local storage
+                  </p>
+                  <p className="text-xs text-indigo-200/65 mt-1 mb-3.5">
+                    Streams locally in browser memory · No 2 GB full-file upload delay
+                  </p>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <LiquidGlassButton
+                      pill
+                      variant="primary"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-4 py-2.5 min-h-[44px] text-xs font-semibold cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-sky-300"
+                    >
+                      <FileAudio className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Select Audio File</span>
+                    </LiquidGlassButton>
+
+                    <LiquidGlassButton
+                      pill
+                      variant="clear"
+                      onClick={() => void handleLoadDemoTrack()}
+                      disabled={isConverting}
+                      className="px-4 py-2.5 min-h-[44px] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-sky-300"
+                    >
+                      <Play className="w-3.5 h-3.5 text-sky-200 shrink-0" aria-hidden="true" />
+                      <span>Use Demo Stereo WAV</span>
+                    </LiquidGlassButton>
+                  </div>
+                </div>
+
+                {/* Loaded Track & Audition Scrub */}
+                <AnimatePresence mode="wait">
+                  {trackMeta ? (
+                    <motion.div
+                      key={trackMeta.name}
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                      className="console-well rounded-xl p-3.5 flex flex-col gap-3"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {isPlaying && (
+                              <span className="inline-flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                                <span className="w-[2.5px] h-full rounded-full bg-sky-400 animate-eq-bar-1" />
+                                <span className="w-[2.5px] h-full rounded-full bg-indigo-400 animate-eq-bar-2" />
+                                <span className="w-[2.5px] h-full rounded-full bg-purple-400 animate-eq-bar-3" />
+                              </span>
+                            )}
+                            <p className="text-sm font-semibold text-white truncate" title={trackMeta.name}>
+                              {trackMeta.name}
+                            </p>
+                          </div>
+                          <p className="text-xs font-mono tabular-nums text-slate-400 mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span>{formatFileSize(trackMeta.sizeBytes)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{trackMeta.sampleRate.toLocaleString()} Hz</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {trackMeta.sourceChannels === 1
+                                ? 'Mono'
+                                : trackMeta.sourceChannels === 2
+                                  ? 'Stereo (2.0)'
+                                  : `${trackMeta.sourceChannels} Channels`}
                             </span>
-                          )}
-                          <p
-                            className="text-sm font-semibold text-white truncate"
-                            title={trackMeta.name}
-                          >
-                            {trackMeta.name}
                           </p>
                         </div>
-                      <p className="text-[11px] sm:text-xs font-mono text-slate-300/85 mt-1 tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                        <span className="whitespace-nowrap">{formatFileSize(trackMeta.sizeBytes)}</span>
-                        <span className="text-cyan-400/50" aria-hidden="true">·</span>
-                        <span className="whitespace-nowrap">{trackMeta.sampleRate.toLocaleString()} Hz</span>
-                        <span className="text-cyan-400/50" aria-hidden="true">·</span>
-                        <span className="whitespace-nowrap">
-                          {trackMeta.sourceChannels === 1
-                            ? 'Mono'
-                            : trackMeta.sourceChannels === 2
-                              ? 'Stereo (2.0)'
-                              : `${trackMeta.sourceChannels} Channels`}
+
+                        <LiquidGlassButton
+                          pill
+                          variant={isPlaying ? 'tint-emerald' : 'clear'}
+                          onClick={() => void handleTogglePlayback()}
+                          disabled={isLoadingTrack || !previewSupported}
+                          aria-label={
+                            !previewSupported
+                              ? 'Browser audition unavailable for this container'
+                              : isPlaying
+                                ? 'Pause stage audition'
+                                : 'Play stage audition'
+                          }
+                          className="px-4 py-2 min-h-[44px] lg:min-h-[38px] text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300"
+                        >
+                          {isLoadingTrack ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 text-cyan-200 animate-spin" aria-hidden="true" />
+                              <span>Loading...</span>
+                            </>
+                          ) : isPlaying ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5 text-emerald-200" aria-hidden="true" />
+                              <span>Pause</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5 text-cyan-200" aria-hidden="true" />
+                              <span>Audition</span>
+                            </>
+                          )}
+                        </LiquidGlassButton>
+                      </div>
+
+                      {isLoadingTrack && (
+                        <div
+                          className="flex items-center gap-2 text-xs text-cyan-300"
+                          data-testid="track-metadata-loading"
+                        >
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                          <span>{loadingStatusText}</span>
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="font-mono text-xs tabular-nums text-cyan-300 w-10 shrink-0">
+                          {formatDuration(playbackTimeSec)}
                         </span>
-                      </p>
-                    </div>
+                        <div className="flex-1 min-w-0 flex items-center">
+                          <label htmlFor="playback-scrub" className="sr-only">
+                            Playback timeline position
+                          </label>
+                          <input
+                            id="playback-scrub"
+                            type="range"
+                            min={0}
+                            max={Math.max(1, trackMeta.durationSec)}
+                            step={0.1}
+                            value={Math.min(trackMeta.durationSec || 0, playbackTimeSec)}
+                            disabled={trackMeta.durationSec <= 0}
+                            onChange={(e) => {
+                              const sec = Number(e.target.value);
+                              setPlaybackTimeSec(sec);
+                              void playerRef.current?.seek(sec);
+                            }}
+                            className="studio-scrub w-full min-w-0"
+                          />
+                        </div>
+                        <span className="font-mono text-xs tabular-nums text-slate-400 w-10 text-right shrink-0">
+                          {formatDuration(trackMeta.durationSec)}
+                        </span>
+                      </div>
+                    </motion.div>
+                  ) : (
+                    <p className="text-xs text-slate-400">
+                      No track loaded yet. Select an audio file or load the demo stereo track to audition and encode.
+                    </p>
+                  )}
+                </AnimatePresence>
+              </section>
 
-                    <motion.button
-                      type="button"
-                      whileHover={{ y: -1.5 }}
-                      whileTap={{ scale: 0.95 }}
-                      onClick={() => void handleTogglePlayback()}
-                      disabled={isLoadingTrack}
-                      aria-label={isPlaying ? 'Pause stage audition' : 'Play stage audition'}
-                      className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-lg text-xs font-semibold transition-colors duration-160 cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
-                        isPlaying
-                          ? 'hardware-pill-active-cyan text-white'
-                          : 'hardware-btn text-cyan-100 hover:text-white'
-                      }`}
-                    >
-                      <AnimatePresence mode="wait">
-                        {isLoadingTrack ? (
-                          <motion.span
-                            key="btn-load"
-                            initial={{ opacity: 0, scale: 0.85 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.85 }}
-                            transition={{ duration: 0.14 }}
-                            className="inline-flex items-center gap-1.5"
-                          >
-                            <Loader2 className="w-3.5 h-3.5 text-[#00F0FF] animate-spin" aria-hidden="true" />
-                            <span>Loading...</span>
-                          </motion.span>
-                        ) : isPlaying ? (
-                          <motion.span
-                            key="btn-pause"
-                            initial={{ opacity: 0, scale: 0.85 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.85 }}
-                            transition={{ duration: 0.14 }}
-                            className="inline-flex items-center gap-1.5"
-                          >
-                            <Pause className="w-3.5 h-3.5 text-[#00F0FF]" aria-hidden="true" />
-                            <span>Pause</span>
-                          </motion.span>
-                        ) : (
-                          <motion.span
-                            key="btn-play"
-                            initial={{ opacity: 0, scale: 0.85 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.85 }}
-                            transition={{ duration: 0.14 }}
-                            className="inline-flex items-center gap-1.5"
-                          >
-                            <Play className="w-3.5 h-3.5 text-[#00F0FF]" aria-hidden="true" />
-                            <span>Audition</span>
-                          </motion.span>
-                        )}
-                      </AnimatePresence>
-                    </motion.button>
-                  </div>
-
-                  <AnimatePresence>
-                    {isLoadingTrack && (
-                      <motion.div
-                        initial={{ opacity: 0, y: -4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -4 }}
-                        transition={{ duration: 0.18 }}
-                        className="flex items-center gap-2 rounded-lg bg-[#07090E]/85 border border-cyan-400/25 px-3 py-2 text-xs text-cyan-200"
-                        data-testid="track-metadata-loading"
-                      >
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[#00F0FF]" aria-hidden="true" />
-                        <span>{loadingStatusText}</span>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-
-                  {/* Interactive Playback Progress Scrubber */}
-                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                    <span className="font-mono text-[11px] tabular-nums text-cyan-200 w-9 shrink-0">
-                      {formatDuration(playbackTimeSec)}
-                    </span>
-                    <div className="flex-1 min-w-0 flex items-center">
-                      <label htmlFor="playback-scrub" className="sr-only">
-                        Playback timeline position
-                      </label>
-                      <input
-                        id="playback-scrub"
-                        type="range"
-                        min={0}
-                        max={Math.max(1, trackMeta.durationSec)}
-                        step={0.1}
-                        value={Math.min(trackMeta.durationSec || 0, playbackTimeSec)}
-                        disabled={trackMeta.durationSec <= 0}
-                        onChange={(e) => {
-                          const sec = Number(e.target.value);
-                          setPlaybackTimeSec(sec);
-                          void playerRef.current?.seek(sec);
-                        }}
-                        className="studio-scrub w-full min-w-0"
-                      />
-                    </div>
-                    <span className="font-mono text-[11px] tabular-nums text-slate-400 w-9 text-right shrink-0">
-                      {formatDuration(trackMeta.durationSec)}
-                    </span>
-                  </div>
-                </motion.div>
-              ) : (
-                <motion.p
-                  key="no-track-empty"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.18 }}
-                  className="text-xs text-slate-300/75 px-1"
-                >
-                  No track loaded yet. Select an audio file or load the built-in stereo demo track to preview the Acoustic Stage Monitor and encode to 5.1 AC3.
-                </motion.p>
-              )}
-              </AnimatePresence>
-            </motion.section>
-
-            {/* Encoding & Export Rack */}
-            <motion.section
-              id="encoding-rack"
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.24, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
-              aria-label="Spatial Encoding and Format Settings"
-              className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 w-full min-w-0 overflow-hidden"
-            >
-              <div>
-                <h2 className="font-display text-lg font-semibold text-white">
-                  {exportFormat === '8d-spatial'
-                    ? '8D Spatial Audio Processor'
-                    : `5.1 ${exportFormat.toUpperCase()} Encoding Profile`}
-                </h2>
-                <AnimatePresence mode="wait">
-                  <motion.p
-                    key={`${exportFormat}-${spatialContainer}-${orbitPeriodSec}-${bitrateKbps}`}
-                    initial={{ opacity: 0, y: 3 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -3 }}
-                    transition={{ duration: 0.15 }}
-                    className="text-xs font-mono text-emerald-200/85 mt-1"
-                  >
+              {/* Section 2: Encoding Format & Output Settings */}
+              <section
+                id="encoding-rack"
+                aria-label="Spatial Encoding and Format Settings"
+                className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col gap-4 w-full min-w-0"
+              >
+                <div>
+                  <h2 className="font-display text-base sm:text-lg font-semibold text-white">
+                    {exportFormat === '8d-spatial'
+                      ? '8D Spatial Audio Processor'
+                      : exportFormat === '8d-51-ac3'
+                        ? 'True 5.1 Rotating 8D AC3'
+                        : `5.1 ${exportFormat.toUpperCase()} Encoding Profile`}
+                  </h2>
+                  <p className="text-xs font-mono text-violet-300 mt-1">
                     {exportFormat === '8d-spatial'
                       ? `Mode: 360° Binaural (.${spatialContainer}) · ${orbitPeriodSec}s orbit · 48 kHz`
-                      : exportFormat === 'ac3'
-                        ? `Codec: ac3 · ${bitrateKbps} kbps · 48 kHz · 5.1 (6ch)`
-                        : exportFormat === 'dts'
-                          ? 'Codec: dca · 768 kbps · 48 kHz · 5.1 (6ch)'
-                          : 'Codec: flac · Lossless · 48 kHz · 5.1 (6ch)'}
-                  </motion.p>
-                </AnimatePresence>
-              </div>
-
-              {/* Export / Processing Format Selector (AC3, DTS, FLAC, 8D Spatial) */}
-              <div>
-                <span className="block text-xs font-medium text-slate-200 mb-2">
-                  Export &amp; Processing Format
-                </span>
-                <div
-                  className="hardware-pill-track grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-xl"
-                  role="group"
-                  aria-label="Output audio format"
-                >
-                  {FORMAT_OPTIONS.map((opt) => {
-                    const selected = exportFormat === opt.value;
-                    const is8dOpt = opt.value === '8d-spatial';
-                    return (
-                      <motion.button
-                        key={opt.value}
-                        type="button"
-                        whileHover={isConverting ? undefined : { y: -1 }}
-                        whileTap={isConverting ? undefined : { scale: 0.96 }}
-                        onClick={() => setExportFormat(opt.value)}
-                        disabled={isConverting}
-                        aria-pressed={selected}
-                        data-testid={`format-btn-${opt.value}`}
-                        className={`py-2 px-1.5 rounded-lg text-center transition-colors duration-160 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
-                          selected
-                            ? is8dOpt
-                              ? 'hardware-pill-active-violet text-white'
-                              : 'hardware-pill-active-cyan text-white'
-                            : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
-                        }`}
-                      >
-                        <span className="block font-mono text-xs font-semibold leading-tight">
-                          {opt.label}
-                        </span>
-                        <span className="block font-mono text-[10px] text-slate-300/80 mt-0.5 leading-tight">
-                          {opt.sub}
-                        </span>
-                      </motion.button>
-                    );
-                  })}
+                      : exportFormat === '8d-51-ac3'
+                        ? `Codec: ac3 · ${bitrateKbps} kbps · ${orbitPeriodSec}s orbit · 48 kHz · 5.1 (6ch)`
+                        : exportFormat === 'ac3'
+                          ? `Codec: ac3 · ${bitrateKbps} kbps · 48 kHz · 5.1 (6ch)`
+                          : exportFormat === 'dts'
+                            ? 'Codec: dca · 768 kbps · 48 kHz · 5.1 (6ch)'
+                            : 'Codec: flac · Lossless · 48 kHz · 5.1 (6ch)'}
+                  </p>
                 </div>
-              </div>
 
-              <AnimatePresence mode="wait">
-                {exportFormat === '8d-spatial' ? (
-                  <motion.div
-                    key="mode-8d-spatial"
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                    className="flex flex-col gap-3.5"
-                    data-testid="spatial-8d-controls"
+                {/* Output Format Segmented Tabs */}
+                <div>
+                  <span className="block text-xs font-medium text-slate-300 mb-2">
+                    Export &amp; Processing Format
+                  </span>
+                  <div
+                    className="console-segment-track grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-xl"
+                    role="group"
+                    aria-label="Output audio format"
                   >
-                    {/* 8D Output Container (.mp3 / .wav) */}
-                    <div>
-                      <span className="block text-xs font-medium text-slate-200 mb-2">
-                        8D Audio Container
-                      </span>
-                      <div className="hardware-pill-track grid grid-cols-2 gap-1.5 p-1 rounded-xl">
-                        {SPATIAL_CONTAINER_OPTIONS.map((opt) => (
-                          <motion.button
-                            key={opt.value}
-                            type="button"
-                            whileHover={isConverting ? undefined : { y: -1 }}
-                            whileTap={isConverting ? undefined : { scale: 0.96 }}
-                            onClick={() => setSpatialContainer(opt.value)}
-                            disabled={isConverting}
-                            aria-pressed={spatialContainer === opt.value}
-                            data-testid={`container-btn-${opt.value}`}
-                            className={`py-2 px-2 rounded-lg text-xs font-mono font-medium transition-colors duration-160 cursor-pointer whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
-                              spatialContainer === opt.value
-                                ? 'hardware-pill-active-cyan text-white'
+                    {FORMAT_OPTIONS.map((opt) => {
+                      const selected = exportFormat === opt.value;
+                      const is8dOpt = opt.value === '8d-spatial' || opt.value === '8d-51-ac3';
+                      const isFeatured = Boolean(opt.featured);
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setExportFormat(opt.value)}
+                          disabled={isConverting}
+                          aria-pressed={selected}
+                          data-testid={`format-btn-${opt.value}`}
+                          className={`${
+                            isFeatured
+                              ? 'col-span-2 sm:col-span-4 py-2.5 px-3 flex items-center justify-between gap-2 text-left'
+                              : 'py-2 px-2 text-center'
+                          } min-h-[44px] rounded-lg transition-colors duration-150 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                            selected
+                              ? is8dOpt
+                                ? 'console-tab-active-violet'
+                                : 'console-tab-active-cyan'
+                              : isFeatured
+                                ? 'border border-cyan-300/30 bg-gradient-to-r from-violet-500/12 via-cyan-500/10 to-emerald-500/10 text-slate-100 hover:border-cyan-200/60 hover:bg-white/[0.06]'
                                 : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
-                            }`}
-                          >
-                            {opt.label}
-                          </motion.button>
-                        ))}
-                      </div>
-                    </div>
+                          }`}
+                        >
+                          {isFeatured ? (
+                            <>
+                              <span className="min-w-0">
+                                <span className="block font-mono text-xs font-bold leading-tight text-white">
+                                  {opt.label}
+                                </span>
+                                <span className="block font-mono text-[10px] text-cyan-200/90 mt-0.5 leading-tight">
+                                  {opt.sub}
+                                </span>
+                              </span>
+                              <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300 shrink-0">
+                                New
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="block font-mono text-xs font-semibold leading-tight whitespace-nowrap">
+                                {opt.label}
+                              </span>
+                              <span className="block font-mono text-[10px] text-slate-400 mt-0.5 leading-tight whitespace-nowrap">
+                                {opt.sub}
+                              </span>
+                            </>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
-                    {/* 360-Degree Orbit Speed */}
-                    <div>
-                      <span className="block text-xs font-medium text-slate-200 mb-2">
-                        360° Rotation Speed
-                      </span>
-                      <div className="hardware-pill-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
-                        {ORBIT_SPEED_OPTIONS.map((opt) => (
-                          <motion.button
-                            key={opt.value}
-                            type="button"
-                            whileHover={isConverting ? undefined : { y: -1 }}
-                            whileTap={isConverting ? undefined : { scale: 0.96 }}
-                            onClick={() => setOrbitPeriodSec(opt.value)}
-                            disabled={isConverting}
-                            aria-pressed={orbitPeriodSec === opt.value}
-                            className={`py-2 px-1.5 rounded-lg text-[10px] sm:text-[11px] font-mono font-medium transition-colors duration-160 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
-                              orbitPeriodSec === opt.value
-                                ? 'hardware-pill-active-violet text-white'
-                                : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
-                            }`}
-                          >
-                            {opt.label}
-                          </motion.button>
-                        ))}
-                      </div>
-                    </div>
+                {/* Format-Specific Parameters */}
+                <AnimatePresence mode="wait">
+                  {exportFormat === '8d-51-ac3' ? (
+                    <motion.div
+                      key="mode-8d-51-ac3"
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="flex flex-col gap-3.5"
+                      data-testid="spatial-8d-51-controls"
+                    >
+                      <p className="text-[11px] leading-relaxed text-cyan-100/90 rounded-lg bg-[#081523]/80 border border-cyan-300/25 px-3 py-2">
+                        True 6-channel AC3 rotating clockwise across <span className="font-mono text-cyan-200">C → FR → SR → SL → FL</span> with steady <span className="font-mono text-emerald-300">LFE</span> bass for DVD players &amp; home theaters.
+                      </p>
 
-                    {/* Spinning 8D Binaural Radar Indicator */}
-                    <Spatial8DRadar
-                      active={isPlaying || isConverting}
-                      isConverting={isConverting}
-                      orbitPeriodSec={orbitPeriodSec}
-                      liveAngleDeg={isPlaying ? orbitAngleDeg : null}
-                    />
-                  </motion.div>
-                ) : (
-                  <motion.div
-                    key="mode-51-surround"
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                    className="flex flex-col gap-3.5"
-                  >
-                    {/* AC3 Bitrate selector */}
-                    {exportFormat === 'ac3' && (
                       <div>
-                        <span className="block text-xs font-medium text-slate-200 mb-2">
+                        <span className="block text-xs font-medium text-slate-300 mb-2">
                           Target AC3 Bitrate
                         </span>
-                        <div className="hardware-pill-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
+                        <div className="console-segment-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
                           {BITRATE_OPTIONS.map((opt) => (
-                            <motion.button
+                            <button
                               key={opt.value}
                               type="button"
-                              whileHover={isConverting ? undefined : { y: -1 }}
-                              whileTap={isConverting ? undefined : { scale: 0.96 }}
                               onClick={() => setBitrateKbps(opt.value)}
                               disabled={isConverting}
                               aria-pressed={bitrateKbps === opt.value}
-                              className={`py-2 px-1.5 sm:px-2 rounded-lg text-[11px] sm:text-xs font-mono font-medium transition-colors duration-160 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                              className={`py-2 px-2 min-h-[44px] lg:min-h-[38px] rounded-lg text-xs font-mono font-medium transition-colors duration-150 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
                                 bitrateKbps === opt.value
-                                  ? 'hardware-pill-active-cyan text-white'
+                                  ? 'console-tab-active-cyan'
                                   : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
                               }`}
                             >
                               {opt.label}
-                            </motion.button>
+                            </button>
                           ))}
                         </div>
                       </div>
-                    )}
 
-                    {/* Spatial Upmix Profile */}
-                    <div>
-                      <span className="block text-xs font-medium text-slate-200 mb-2">
-                        Spatial Upmix Matrix
-                      </span>
-                      <div className="hardware-pill-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
-                        {UPMIX_OPTIONS.map((opt) => (
-                          <motion.button
-                            key={opt.value}
-                            type="button"
-                            whileHover={isConverting ? undefined : { y: -1 }}
-                            whileTap={isConverting ? undefined : { scale: 0.96 }}
-                            onClick={() => setUpmixProfile(opt.value)}
-                            disabled={isConverting}
-                            aria-pressed={upmixProfile === opt.value}
-                            className={`py-2 px-1.5 sm:px-2 rounded-lg text-[10px] sm:text-xs font-medium transition-colors duration-160 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
-                              upmixProfile === opt.value
-                                ? 'hardware-pill-active-emerald text-white'
-                                : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
-                            }`}
-                          >
-                            {opt.label}
-                          </motion.button>
-                        ))}
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-2">
+                          360° Speaker Orbit Speed
+                        </span>
+                        <div className="console-segment-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
+                          {ORBIT_SPEED_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => setOrbitPeriodSec(opt.value)}
+                              disabled={isConverting}
+                              aria-pressed={orbitPeriodSec === opt.value}
+                              className={`py-2 px-1.5 min-h-[44px] lg:min-h-[38px] rounded-lg text-[11px] font-mono font-medium transition-colors duration-150 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                                orbitPeriodSec === opt.value
+                                  ? 'console-tab-active-violet'
+                                  : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
 
-              {/* Primary Convert CTA */}
-              <motion.button
-                type="button"
-                whileHover={!sourceFile || isLoadingTrack || isConverting ? undefined : { y: -1.5 }}
-                whileTap={!sourceFile || isLoadingTrack || isConverting ? undefined : { scale: 0.98 }}
-                onClick={() => void handleConvert()}
-                disabled={!sourceFile || isLoadingTrack || isConverting}
-                data-testid="convert-primary-btn"
-                className="hardware-cta-primary relative w-full py-3.5 px-5 rounded-xl font-semibold text-sm disabled:opacity-45 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-300"
-              >
-                {sourceFile && !isLoadingTrack && !isConverting && (
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/35 to-transparent animate-cta-sheen"
-                  />
-                )}
-                {isConverting ? (
-                  <>
-                    <Loader2 className="relative z-10 w-4 h-4 animate-spin" aria-hidden="true" />
-                    <span className="relative z-10">
-                      {exportFormat === '8d-spatial'
-                        ? `Rendering 8D Spatial (.${spatialContainer})...`
-                        : `Converting to 5.1 ${exportFormat.toUpperCase()}...`}
-                    </span>
-                  </>
-                ) : (
-                  <span className="relative z-10">
-                    {exportFormat === '8d-spatial'
-                      ? `Convert to 8D Spatial (.${spatialContainer})`
-                      : `Convert to 5.1 ${exportFormat.toUpperCase()}`}
-                  </span>
-                )}
-              </motion.button>
-
-              {/* Progress Bar, Cancel Control, Active 8D Spinning Radar & User-Facing Status Log */}
-              <AnimatePresence>
-                {(isConverting || phase === 'completed') && (
-                  <motion.div
-                    key="conversion-progress-panel"
-                    initial={{ opacity: 0, y: 8, scale: 0.985 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -5 }}
-                    transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                    className="glass-subpanel rounded-xl p-3.5 flex flex-col gap-2.5"
-                  >
-                    {isConverting && exportFormat === '8d-spatial' && (
                       <Spatial8DRadar
+                        mode="speaker-51"
+                        active={isPlaying || isConverting}
+                        isConverting={isConverting}
+                        orbitPeriodSec={orbitPeriodSec}
+                        liveAngleDeg={null}
+                      />
+                    </motion.div>
+                  ) : exportFormat === '8d-spatial' ? (
+                    <motion.div
+                      key="mode-8d-spatial"
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="flex flex-col gap-3.5"
+                      data-testid="spatial-8d-controls"
+                    >
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-2">
+                          8D Audio Container
+                        </span>
+                        <div className="console-segment-track grid grid-cols-2 gap-1.5 p-1 rounded-xl">
+                          {SPATIAL_CONTAINER_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => setSpatialContainer(opt.value)}
+                              disabled={isConverting}
+                              aria-pressed={spatialContainer === opt.value}
+                              data-testid={`container-btn-${opt.value}`}
+                              className={`py-2 px-3 min-h-[44px] lg:min-h-[38px] rounded-lg text-xs font-mono font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                                spatialContainer === opt.value
+                                  ? 'console-tab-active-cyan'
+                                  : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-2">
+                          360° Rotation Speed
+                        </span>
+                        <div className="console-segment-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
+                          {ORBIT_SPEED_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => setOrbitPeriodSec(opt.value)}
+                              disabled={isConverting}
+                              aria-pressed={orbitPeriodSec === opt.value}
+                              className={`py-2 px-1.5 min-h-[44px] lg:min-h-[38px] rounded-lg text-[11px] font-mono font-medium transition-colors duration-150 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                                orbitPeriodSec === opt.value
+                                  ? 'console-tab-active-violet'
+                                  : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <Spatial8DRadar
+                        active={isPlaying || isConverting}
+                        isConverting={isConverting}
+                        orbitPeriodSec={orbitPeriodSec}
+                        liveAngleDeg={isPlaying ? orbitAngleDeg : null}
+                      />
+                    </motion.div>
+                  ) : (
+                    <motion.div
+                      key="mode-51-surround"
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="flex flex-col gap-3.5"
+                    >
+                      {exportFormat === 'ac3' && (
+                        <div>
+                          <span className="block text-xs font-medium text-slate-300 mb-2">
+                            Target AC3 Bitrate
+                          </span>
+                          <div className="console-segment-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
+                            {BITRATE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => setBitrateKbps(opt.value)}
+                                disabled={isConverting}
+                                aria-pressed={bitrateKbps === opt.value}
+                                className={`py-2 px-2 min-h-[44px] lg:min-h-[38px] rounded-lg text-xs font-mono font-medium transition-colors duration-150 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                                  bitrateKbps === opt.value
+                                    ? 'console-tab-active-cyan'
+                                    : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-2">
+                          Spatial Upmix Matrix
+                        </span>
+                        <div className="console-segment-track grid grid-cols-3 gap-1.5 p-1 rounded-xl">
+                          {UPMIX_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => setUpmixProfile(opt.value)}
+                              disabled={isConverting}
+                              aria-pressed={upmixProfile === opt.value}
+                              className={`py-2 px-1.5 min-h-[44px] lg:min-h-[38px] rounded-lg text-[11px] sm:text-xs font-medium transition-colors duration-150 cursor-pointer min-w-0 truncate disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                                upmixProfile === opt.value
+                                  ? 'console-tab-active-emerald'
+                                  : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {/* Primary Convert CTA */}
+                <LiquidGlassButton
+                  pill
+                  variant="primary"
+                  onClick={() => void handleConvert()}
+                  disabled={!sourceFile || isLoadingTrack || isConverting}
+                  data-testid="convert-primary-btn"
+                  className="w-full py-3.5 px-5 min-h-[48px] font-semibold text-sm disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-300"
+                >
+                  {isConverting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        {exportFormat === '8d-spatial'
+                          ? `Rendering 8D Spatial (.${spatialContainer})...`
+                          : exportFormat === '8d-51-ac3'
+                            ? 'Rendering 5.1 8D Rotating AC3...'
+                            : `Converting to 5.1 ${exportFormat.toUpperCase()}...`}
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      {exportFormat === '8d-spatial'
+                        ? `Convert to 8D Spatial (.${spatialContainer})`
+                        : exportFormat === '8d-51-ac3'
+                          ? 'Convert to 5.1 8D AC3'
+                          : `Convert to 5.1 ${exportFormat.toUpperCase()}`}
+                    </span>
+                  )}
+                </LiquidGlassButton>
+
+                {/* Live Progress Telemetry & Log */}
+                {(isConverting || phase === 'completed') && (
+                  <div className="console-well rounded-xl p-3.5 flex flex-col gap-2.5">
+                    {isConverting && (exportFormat === '8d-spatial' || exportFormat === '8d-51-ac3') && (
+                      <Spatial8DRadar
+                        mode={exportFormat === '8d-51-ac3' ? 'speaker-51' : 'binaural'}
                         compact
                         active
                         isConverting
                         orbitPeriodSec={orbitPeriodSec}
                       />
                     )}
-                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2 text-xs">
-                      <span className="text-cyan-100 font-medium leading-snug inline-flex items-center gap-1.5">
-                        {isConverting && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#00F0FF] animate-badge-breathe shrink-0" aria-hidden="true" />
-                        )}
-                        <span>{PHASE_LABELS[phase]}</span>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 text-xs">
+                      <span className="text-slate-100 font-medium leading-snug">
+                        {PHASE_LABELS[phase]}
                       </span>
-                      <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                      <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
                         <span
-                          className="font-mono tabular-nums text-[11px] text-slate-300"
+                          className="font-mono tabular-nums text-[11px] text-slate-400"
                           data-testid="conversion-telemetry"
                         >
                           {progressTelemetry.elapsedLabel} · {progressTelemetry.etaLabel}
                         </span>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono tabular-nums text-cyan-300 font-semibold">
-                            {progressPct}%
-                          </span>
-                          {isConverting && (
-                            <motion.button
-                              type="button"
-                              whileTap={{ scale: 0.94 }}
-                              onClick={handleCancelConversion}
-                              aria-label="Cancel audio conversion"
-                              data-testid="cancel-conversion-btn"
-                              className="hardware-btn px-2.5 py-1 rounded-md text-[11px] font-medium text-rose-200 hover:text-white hover:border-rose-400/50 cursor-pointer"
-                            >
-                              Cancel
-                            </motion.button>
-                          )}
-                        </div>
+                        <span className="font-mono tabular-nums text-cyan-300 font-semibold">
+                          {progressPct}%
+                        </span>
+                        {isConverting && (
+                          <LiquidGlassButton
+                            pill
+                            variant="tint-rose"
+                            onClick={handleCancelConversion}
+                            aria-label="Cancel audio conversion"
+                            data-testid="cancel-conversion-btn"
+                            className="px-3 py-1 min-h-[32px] text-[11px] font-medium cursor-pointer"
+                          >
+                            Cancel
+                          </LiquidGlassButton>
+                        )}
                       </div>
                     </div>
-                    <div className="relative h-2 w-full rounded-full bg-slate-900 overflow-hidden">
+
+                    <div className="relative h-2 w-full rounded-full bg-[#050510] border border-indigo-400/20 overflow-hidden">
                       <div
-                        className="relative h-full w-full origin-left rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-transform duration-200 ease-out overflow-hidden"
+                        className="relative h-full w-full origin-left rounded-full bg-gradient-to-r from-sky-400 via-indigo-400 to-purple-500 transition-transform duration-200 ease-out overflow-hidden"
                         style={{ transform: `scaleX(${Math.max(0, Math.min(1, progressPct / 100)).toFixed(4)})` }}
                       >
                         {isConverting && (
@@ -1304,208 +1368,178 @@ export function ConverterStudio({
                         )}
                       </div>
                     </div>
+
                     {isConverting && (
-                      <p className="text-[11px] text-cyan-200/75 leading-snug">
+                      <p className="text-[11px] text-slate-400 leading-snug">
                         {runtimeEnv === 'windows-desktop'
-                          ? 'Background tray execution active — safe to minimize or close to tray while converting.'
+                          ? 'Background tray execution active — safe to minimize while converting.'
                           : runtimeEnv === 'android-native'
-                            ? 'Background service active — silent progress and completion alerts appear in the top system notification bar.'
-                            : 'Off-thread streaming active — silent progress and completion alerts use your system notification bar.'}
+                            ? 'Background service active — progress and completion alerts appear in your notification bar.'
+                            : 'Off-thread streaming active — progress updates locally without blocking playback.'}
                       </p>
                     )}
+
                     {conversionLogs.length > 0 && (
                       <ul
                         aria-label="Conversion status log"
-                        className="mt-0.5 space-y-1 text-[11px] font-mono text-slate-300/90 leading-snug"
+                        className="mt-0.5 space-y-1 text-[11px] font-mono text-slate-300 leading-snug"
                         data-testid="conversion-status-log"
                       >
                         {conversionLogs.map((entry, idx) => (
-                          <motion.li
-                            key={`${idx}-${entry}`}
-                            initial={{ opacity: 0, x: -6 }}
-                            animate={{ opacity: 1, x: 0 }}
-                            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                            className="break-words"
-                          >
-                            <span className="text-emerald-400/90 mr-1.5">›</span>
+                          <li key={`${idx}-${entry}`} className="break-words">
+                            <span className="text-violet-400 mr-1.5">›</span>
                             {entry}
-                          </motion.li>
+                          </li>
                         ))}
                       </ul>
                     )}
-                  </motion.div>
+                  </div>
                 )}
-              </AnimatePresence>
 
-              {/* User-Friendly Error State */}
-              <AnimatePresence>
+                {/* Error Alert */}
                 {errorMessage && (
-                  <motion.div
-                    key={errorMessage}
-                    initial={{ opacity: 0, y: 6, scale: 0.985 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -4, scale: 0.985 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                  <div
                     role="alert"
-                    className="animate-error-shake rounded-xl bg-rose-950/75 border border-rose-400/45 p-4 flex items-start gap-3 text-rose-100"
+                    className="animate-error-shake rounded-xl bg-rose-950/60 border border-rose-400/45 p-3.5 flex items-start gap-3 text-rose-100"
                   >
                     <AlertCircle className="w-5 h-5 text-rose-300 shrink-0 mt-0.5" aria-hidden="true" />
                     <div className="flex-1 min-w-0">
                       <p className="text-xs font-semibold text-rose-200">Conversion Failed</p>
                       <p className="text-xs text-rose-100/90 mt-1 leading-relaxed">{errorMessage}</p>
                     </div>
-                    <motion.button
+                    <button
                       type="button"
-                      whileTap={{ scale: 0.88 }}
                       onClick={() => setErrorMessage(null)}
                       aria-label="Dismiss conversion error"
-                      className="text-rose-200 hover:text-white p-1 rounded cursor-pointer transition-colors"
+                      className="text-rose-200 hover:text-white p-1.5 min-w-[36px] min-h-[36px] flex items-center justify-center rounded cursor-pointer"
                     >
                       <X className="w-4 h-4" aria-hidden="true" />
-                    </motion.button>
-                  </motion.div>
+                    </button>
+                  </div>
                 )}
-              </AnimatePresence>
 
-              {/* Download Ready Result & Channel Verification */}
-              <AnimatePresence>
+                {/* Download Ready Card */}
                 {conversionResult && (
                   <motion.div
-                    key={conversionResult.outputFilename}
-                    initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                    initial={{ opacity: 0, y: 8, scale: 0.985 }}
                     animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -6, scale: 0.98 }}
-                    transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-                    className="rounded-xl bg-[#09151C]/96 border border-emerald-400/45 shadow-[0_0_24px_-8px_rgba(52,211,153,0.3)] p-4 flex flex-col gap-3"
+                    transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+                    className="rounded-xl bg-[#0b0d24]/92 border border-indigo-400/50 shadow-[0_0_26px_-8px_rgba(139,92,246,0.48)] p-4 flex flex-col gap-3"
                     data-testid="conversion-result"
                   >
                     <div className="flex items-start gap-2.5">
-                      <motion.div
-                        initial={{ scale: 0.5, rotate: -25 }}
-                        animate={{ scale: 1, rotate: 0 }}
-                        transition={{ type: 'spring', stiffness: 480, damping: 20 }}
-                      >
-                        <CheckCircle2
-                          className="w-5 h-5 text-emerald-300 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
-                      </motion.div>
+                      <CheckCircle2 className="w-5 h-5 text-sky-300 shrink-0 mt-0.5" aria-hidden="true" />
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-semibold text-white truncate">
                           {conversionResult.outputFilename}
                         </p>
-                        <p className="text-[11px] sm:text-xs font-mono text-emerald-200/85 mt-1 tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                          <span className="whitespace-nowrap">{formatFileSize(conversionResult.sizeBytes)}</span>
-                          <span className="text-cyan-400/50" aria-hidden="true">·</span>
-                          <span className="whitespace-nowrap">{conversionResult.codecLabel}</span>
-                          <span className="text-cyan-400/50" aria-hidden="true">·</span>
-                          <span className="whitespace-nowrap">48,000 Hz</span>
-                          <span className="text-cyan-400/50" aria-hidden="true">·</span>
-                          <span className="whitespace-nowrap">
+                        <p className="text-xs font-mono tabular-nums text-indigo-200/90 mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>{formatFileSize(conversionResult.sizeBytes)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{conversionResult.codecLabel}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>48,000 Hz</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
                             {conversionResult.format === '8d-spatial'
                               ? '360° 8D Binaural'
-                              : '5.1 Discrete'}
+                              : conversionResult.format === '8d-51-ac3'
+                                ? '5.1 8D Rotating Orbit'
+                                : '5.1 Discrete'}
                           </span>
                         </p>
                       </div>
                     </div>
 
                     {conversionResult.channelRms && (
-                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 pt-1" aria-label="Encoded 5.1 channel RMS activity">
-                        {(['FL', 'FR', 'C', 'LFE', 'SL', 'SR'] as ChannelId[]).map((chId, chIdx) => {
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5" aria-label="Encoded 5.1 channel RMS activity">
+                        {(['FL', 'FR', 'C', 'LFE', 'SL', 'SR'] as ChannelId[]).map((chId) => {
                           const val = conversionResult.channelRms?.[chId] ?? 0;
                           const pct = Math.min(100, Math.round(val * 260));
                           const barColor =
                             chId === 'LFE'
-                              ? 'bg-emerald-400'
+                              ? 'bg-indigo-400'
                               : chId === 'C'
                                 ? 'bg-amber-400'
                                 : chId === 'SL' || chId === 'SR'
-                                  ? 'bg-violet-400'
-                                  : 'bg-[#00F0FF]';
+                                  ? 'bg-purple-400'
+                                  : 'bg-sky-400';
                           return (
-                            <motion.div
-                              key={chId}
-                              initial={{ opacity: 0, y: 5 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              transition={{ duration: 0.18, delay: 0.04 + chIdx * 0.025 }}
-                              className="rounded-lg bg-[#07090E]/90 border border-slate-700/60 px-1.5 py-1.5 text-center shadow-inner"
-                            >
-                              <span className="block font-mono text-[10px] font-semibold text-slate-200">
-                                {chId}
-                              </span>
-                              <div className="h-1 w-full rounded-full bg-slate-900 mt-1 overflow-hidden">
-                                <motion.div
-                                  initial={{ scaleX: 0 }}
-                                  animate={{ scaleX: Math.max(0.06, pct / 100) }}
-                                  transition={{ duration: 0.32, delay: 0.08 + chIdx * 0.025, ease: [0.16, 1, 0.3, 1] }}
+                              <div
+                                key={chId}
+                                className="rounded-lg bg-[#050614]/90 border border-indigo-400/20 px-2 py-1.5 text-center"
+                              >
+                                <span className="block font-mono text-[10px] font-semibold text-slate-200">
+                                  {chId}
+                                </span>
+                                <div className="h-1 w-full rounded-full bg-[#090c24] mt-1 overflow-hidden">
+                                <div
+                                  style={{ transform: `scaleX(${Math.max(0.06, pct / 100).toFixed(3)})` }}
                                   className={`h-full w-full rounded-full origin-left ${barColor}`}
                                 />
                               </div>
-                            </motion.div>
+                            </div>
                           );
                         })}
                       </div>
                     )}
 
-                    <AnimatePresence>
-                      {downloadStatus && (
-                        <motion.div
-                          key={`${downloadStatus.state}-${downloadStatus.message}`}
-                          initial={{ opacity: 0, y: 4 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0 }}
-                          transition={{ duration: 0.22 }}
-                          role={
-                            downloadStatus.state === 'error' || downloadStatus.state === 'blocked'
-                              ? 'alert'
-                              : 'status'
-                          }
-                          aria-live="polite"
-                          data-testid="download-status-banner"
-                          className={`rounded-lg px-3 py-2 text-[11px] leading-relaxed border flex items-start gap-2 ${
-                            downloadStatus.state === 'error'
-                              ? 'bg-rose-950/60 border-rose-400/50 text-rose-100'
-                              : downloadStatus.state === 'blocked'
-                                ? 'bg-amber-950/55 border-amber-400/50 text-amber-100'
-                                : downloadStatus.state === 'saving'
-                                  ? 'bg-cyan-950/50 border-cyan-400/40 text-cyan-100'
-                                  : 'bg-emerald-950/45 border-emerald-400/40 text-emerald-100'
-                          }`}
-                        >
-                          {downloadStatus.state === 'saving' ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 mt-0.5 text-cyan-300" aria-hidden="true" />
-                          ) : downloadStatus.state === 'error' || downloadStatus.state === 'blocked' ? (
-                            <AlertCircle
-                              className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                                downloadStatus.state === 'error' ? 'text-rose-300' : 'text-amber-300'
-                              }`}
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-300" aria-hidden="true" />
-                          )}
-                          <span className="min-w-0 flex-1 break-words">{downloadStatus.message}</span>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
+                    {downloadStatus && (
+                      <div
+                        role={
+                          downloadStatus.state === 'error' || downloadStatus.state === 'blocked'
+                            ? 'alert'
+                            : 'status'
+                        }
+                        aria-live="polite"
+                        data-testid="download-status-banner"
+                        className={`rounded-lg px-3 py-2 text-xs leading-relaxed border flex items-start gap-2 ${
+                          downloadStatus.state === 'error'
+                            ? 'bg-rose-950/60 border-rose-400/50 text-rose-100'
+                            : downloadStatus.state === 'blocked'
+                              ? 'bg-amber-950/55 border-amber-400/50 text-amber-100'
+                              : downloadStatus.state === 'saving'
+                                ? 'bg-sky-950/50 border-sky-400/45 text-sky-100'
+                                : 'bg-indigo-950/50 border-indigo-400/45 text-indigo-100'
+                        }`}
+                      >
+                        {downloadStatus.state === 'saving' ? (
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0 mt-0.5 text-sky-300" aria-hidden="true" />
+                        ) : downloadStatus.state === 'error' || downloadStatus.state === 'blocked' ? (
+                          <AlertCircle
+                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                              downloadStatus.state === 'error' ? 'text-rose-300' : 'text-amber-300'
+                            }`}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-violet-300" aria-hidden="true" />
+                        )}
+                        <span className="min-w-0 flex-1 break-words">{downloadStatus.message}</span>
+                      </div>
+                    )}
 
                     <div className="flex flex-col gap-2">
-                      <motion.button
-                        type="button"
-                        whileHover={{ y: -1 }}
-                        whileTap={{ scale: 0.98 }}
+                      <LiquidGlassButton
+                        pill
+                        variant="primary"
                         onClick={handleManualDownload}
                         disabled={downloadStatus?.state === 'saving'}
                         data-testid="download-file-btn"
-                        className="hardware-cta-primary w-full py-2.5 px-4 min-h-[40px] rounded-lg font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300"
+                        className="w-full py-2.5 px-4 min-h-[44px] font-semibold text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-cyan-300"
                       >
                         <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
                         <span>Download File</span>
-                        <span className="font-mono text-[10px] opacity-85">
-                          ({conversionResult.format === '8d-spatial' ? '8D' : `5.1 ${conversionResult.format.toUpperCase()}`})
+                        <span className="font-mono text-[11px] opacity-85">
+                          (
+                          {conversionResult.format === '8d-spatial'
+                            ? '8D'
+                            : conversionResult.format === '8d-51-ac3'
+                              ? '5.1 8D AC3'
+                              : `5.1 ${conversionResult.format.toUpperCase()}`}
+                          )
                         </span>
-                      </motion.button>
+                      </LiquidGlassButton>
 
                       {(() => {
                         const caps = detectDownloadCapabilities();
@@ -1519,43 +1553,42 @@ export function ConverterStudio({
                           downloadStatus?.state === 'error';
                         if (!showFallbacks) return null;
                         return (
-                          <div
-                            className="grid grid-cols-2 gap-2"
-                            data-testid="download-fallback-actions"
-                          >
-                            <motion.button
-                              type="button"
-                              whileTap={{ scale: 0.96 }}
+                          <div className="grid grid-cols-2 gap-2" data-testid="download-fallback-actions">
+                            <LiquidGlassButton
+                              pill
+                              variant="clear"
                               onClick={() => void handleShareFallback()}
                               data-testid="share-file-btn"
-                              className="hardware-btn py-2 px-3 min-h-[38px] rounded-lg text-[11px] font-medium text-cyan-100 hover:text-white flex items-center justify-center gap-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-300"
+                              className="py-2 px-3 min-h-[44px] lg:min-h-[38px] text-xs font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-300"
                             >
                               <Share2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                               <span>Share / Save</span>
-                            </motion.button>
+                            </LiquidGlassButton>
 
                             {caps.isAndroidNative ? (
-                              <motion.button
-                                type="button"
-                                whileTap={{ scale: 0.96 }}
+                              <LiquidGlassButton
+                                pill
+                                variant="clear"
                                 onClick={() => void handleOpenNativeFallback()}
                                 data-testid="open-file-btn"
-                                className="hardware-btn py-2 px-3 min-h-[38px] rounded-lg text-[11px] font-medium text-cyan-100 hover:text-white flex items-center justify-center gap-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-300"
+                                className="py-2 px-3 min-h-[44px] lg:min-h-[38px] text-xs font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-300"
                               >
                                 <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                                 <span>Open File</span>
-                              </motion.button>
+                              </LiquidGlassButton>
                             ) : (
-                              <a
+                              <LiquidGlassLink
+                                pill
+                                variant="clear"
                                 href={conversionResult.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 data-testid="open-file-link"
-                                className="hardware-btn py-2 px-3 min-h-[38px] rounded-lg text-[11px] font-medium text-cyan-100 hover:text-white flex items-center justify-center gap-1.5 focus-visible:outline-2 focus-visible:outline-cyan-300"
+                                className="py-2 px-3 min-h-[44px] lg:min-h-[38px] text-xs font-medium focus-visible:outline-2 focus-visible:outline-cyan-300"
                               >
                                 <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                                 <span>Open File</span>
-                              </a>
+                              </LiquidGlassLink>
                             )}
                           </div>
                         );
@@ -1563,12 +1596,16 @@ export function ConverterStudio({
                     </div>
                   </motion.div>
                 )}
-              </AnimatePresence>
-            </motion.section>
-          </div>
+              </section>
+          </motion.div>
 
-          {/* Right Column: Interactive 6-Channel Acoustic Stage Monitor */}
-          <div className="studio-column lg:col-span-7 w-full min-w-0">
+          {/* Right 3D Acoustic Stage & 6-Channel Mixer Column */}
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.36, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
+            className="lg:col-span-7 w-full min-w-0"
+          >
             <AcousticStageMonitor
               channels={channels}
               liveLevelsRef={liveLevelsRef}
@@ -1577,6 +1614,7 @@ export function ConverterStudio({
               spatialMode={exportFormat}
               selectedChannel={selectedChannel}
               activeSweepChannel={activeSweepChannel}
+              mobileSection="all"
               onSelectChannel={setSelectedChannel}
               onUpdateGain={handleUpdateGain}
               onToggleMute={handleToggleMute}
@@ -1585,10 +1623,10 @@ export function ConverterStudio({
               onRunSweep={handleRunSweep}
               onResetChannels={handleResetChannels}
             />
-          </div>
+          </motion.div>
         </div>
 
-        {/* Creative Thinking & Appreciation Card */}
+        {/* Credits & Author Footer */}
         <CreativeThinkingCard />
       </main>
     </div>

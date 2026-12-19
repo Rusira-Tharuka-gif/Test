@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { stepSmoothedWavePoints, WAVE_POINT_COUNT } from '../utils/waveMath';
+import { LiquidGlassButton } from './LiquidGlassButton';
 
 const FOREST_THEATER_IMAGE = '/assets/aistudio/1794649766228_86899eeb.jpg';
 const HEADER_EMBLEM = '/assets/aistudio/surround_x_emblem.png';
@@ -50,7 +51,6 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
     }, FADE_DURATION_MS);
   }, []);
 
-  // 7–8 second loading sequence (~7500ms total including fade) with full timer cleanup and non-blocking ceiling
   useEffect(() => {
     completedRef.current = false;
     setStatusIndex(0);
@@ -102,7 +102,6 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
     };
   }, [triggerDismiss]);
 
-  // Single smooth glowing wave line animation on dark obsidian surface
   useEffect(() => {
     const canvas = canvasRef.current;
     const wrap = canvasWrapRef.current;
@@ -161,13 +160,11 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
       const dtSec = Math.min(0.033, Math.max(0.006, (now - lastNow) * 0.001));
       lastNow = now;
       const t = Math.max(0, (now - mountNow) * 0.001);
-
-      // Fluid calm-to-resonant loading energy pulse
-      const waveEnergy = reducedMotion ? 0.2 : 0.34 + 0.08 * Math.sin(t * 2.1);
+      const waveEnergy = reducedMotion ? 0.2 : 0.38 + 0.1 * Math.sin(t * 2.2);
 
       const nextPoints = stepSmoothedWavePoints(
         pointsRef.current,
-        reducedMotion ? 0.45 : t * 1.05,
+        reducedMotion ? 0.45 : t * 1.15,
         waveEnergy,
         dtSec,
         scratchRef.current,
@@ -184,31 +181,27 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
       const padX = 12;
       const spanW = Math.max(40, cssWidth - padX * 2);
 
-      // Subtle obsidian horizon baseline
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.16)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(padX, midY);
       ctx.lineTo(cssWidth - padX, midY);
       ctx.stroke();
 
-      // Single continuous glowing neon gradient wave
       const grad = ctx.createLinearGradient(padX, 0, cssWidth - padX, 0);
-      grad.addColorStop(0, '#00F0FF');
-      grad.addColorStop(0.5, '#38BDF8');
-      grad.addColorStop(1, '#A855F7');
+      grad.addColorStop(0, '#22D3EE');
+      grad.addColorStop(0.5, '#34D399');
+      grad.addColorStop(1, '#38BDF8');
 
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 2.25;
+      // Soft ambient glow halo
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.24)';
+      ctx.lineWidth = 5.5;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      ctx.shadowColor = 'rgba(0, 240, 255, 0.8)';
-      ctx.shadowBlur = 12;
 
       const n = nextPoints.length;
       ctx.beginPath();
       ctx.moveTo(padX, midY + nextPoints[0] * maxExcursion);
-
       for (let i = 1; i < n - 1; i++) {
         const x = padX + (i / (n - 1)) * spanW;
         const y = midY + nextPoints[i] * maxExcursion;
@@ -216,7 +209,21 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
         const nextY = midY + nextPoints[i + 1] * maxExcursion;
         ctx.quadraticCurveTo(x, y, (x + nextX) * 0.5, (y + nextY) * 0.5);
       }
+      ctx.lineTo(padX + spanW, midY + nextPoints[n - 1] * maxExcursion);
+      ctx.stroke();
 
+      // Core bright ribbon
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(padX, midY + nextPoints[0] * maxExcursion);
+      for (let i = 1; i < n - 1; i++) {
+        const x = padX + (i / (n - 1)) * spanW;
+        const y = midY + nextPoints[i] * maxExcursion;
+        const nextX = padX + ((i + 1) / (n - 1)) * spanW;
+        const nextY = midY + nextPoints[i + 1] * maxExcursion;
+        ctx.quadraticCurveTo(x, y, (x + nextX) * 0.5, (y + nextY) * 0.5);
+      }
       ctx.lineTo(padX + spanW, midY + nextPoints[n - 1] * maxExcursion);
       ctx.stroke();
       ctx.restore();
@@ -247,37 +254,31 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
   return (
     <main
       data-testid="splash-screen"
-      className={`relative z-50 h-[100dvh] min-h-[100dvh] w-full overflow-hidden flex flex-col justify-between transition-opacity duration-500 ease-out ${
+      className={`relative z-50 h-[100dvh] min-h-[100dvh] w-full overflow-hidden bg-[#010a08] flex flex-col items-center justify-center px-4 py-6 transition-opacity duration-500 ease-out ${
         fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
-      style={{
-        background:
-          'radial-gradient(circle at 50% 38%, #0D111A 0%, #090C14 58%, #07090E 100%)',
-      }}
     >
       <h1 className="sr-only">Surround X — Stereo to 5.1 Dolby Digital Audio Studio</h1>
 
-      {/* Soft obsidian ambient stage glow */}
-      {!forestFailed && (
-        <div
-          className="absolute inset-0 pointer-events-none overflow-hidden"
-          aria-hidden="true"
-          style={{
-            background:
-              'radial-gradient(circle at 50% 42%, rgba(0, 240, 255, 0.1) 0%, rgba(13, 17, 26, 0.45) 42%, rgba(7, 9, 14, 0.96) 76%, #07090E 100%)',
-          }}
-        />
-      )}
+      {/* Atmospheric Twilight Forest Glow Orbs */}
+      <div
+        aria-hidden="true"
+        className="animate-ambient-breathe absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[38rem] h-[30rem] rounded-full pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(circle, rgba(34, 211, 238, 0.16) 0%, rgba(16, 185, 129, 0.12) 45%, transparent 72%)',
+        }}
+      />
 
-      {/* Compact Top Bar */}
-      <motion.header
-        initial={{ opacity: 0, y: -8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-        className="relative z-20 w-full max-w-5xl mx-auto px-4 sm:px-8 pt-3 sm:pt-5 flex items-center justify-between gap-3 shrink-0"
-      >
-        <div className="flex items-center gap-2.5 text-xs font-medium tracking-wide text-slate-300 whitespace-nowrap">
-          <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg hardware-badge overflow-hidden shrink-0">
+      {/* Top Floating Brand & Skip Action */}
+      <div className="absolute top-4 inset-x-4 sm:top-6 sm:inset-x-8 z-20 max-w-5xl mx-auto flex items-center justify-between">
+        <motion.div
+          initial={{ opacity: 0, x: -8 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+          className="flex items-center gap-2.5"
+        >
+          <span className="inline-flex items-center justify-center w-9 h-9 rounded-xl hardware-badge overflow-hidden shrink-0 shadow-[0_0_20px_rgba(34,211,238,0.28)]">
             {!emblemFailed ? (
               <img
                 src={HEADER_EMBLEM}
@@ -287,40 +288,40 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
                 className="w-full h-full object-cover"
               />
             ) : (
-              <span className="font-display text-xs font-bold text-[#00F0FF]">X</span>
+              <span className="font-display text-sm font-bold text-cyan-300">X</span>
             )}
           </span>
-          <span className="font-display font-bold tracking-wider text-[#00F0FF]">
-            SURROUND X
+          <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white">
+            Surround <span className="text-cyan-300">X</span>
           </span>
-          <span className="text-cyan-400/40" aria-hidden="true">
-            ·
-          </span>
-          <span className="text-slate-300/85">Spatial Studio</span>
-        </div>
+        </motion.div>
 
-        <motion.button
-          type="button"
-          whileHover={{ scale: 1.03 }}
-          whileTap={{ scale: 0.96 }}
-          onClick={triggerDismiss}
-          className="hardware-btn min-h-[44px] px-4 py-2 rounded-xl text-xs font-medium text-cyan-100 hover:text-white cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-300"
-        >
-          Skip
-        </motion.button>
-      </motion.header>
-
-      {/* Centered Forest Surround Stage Visual + Smooth Glowing Wave Line */}
-      <div className="relative z-10 flex-1 min-h-0 w-full max-w-xl mx-auto px-4 sm:px-6 py-2 flex flex-col items-center justify-center gap-4 sm:gap-5">
-        {/* Forest 5.1 Home Theater Surround Sound Scene */}
         <motion.div
-          initial={{ opacity: 0, y: 10, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.3, delay: 0.04, ease: [0.16, 1, 0.3, 1] }}
-          className="relative w-full max-w-[min(92vw,520px)] max-h-[44dvh] aspect-[4/3] mx-auto rounded-2xl overflow-hidden bg-[#020C16] border border-cyan-400/25 shadow-[0_24px_60px_-16px_rgba(0,0,0,0.95),0_0_36px_-14px_rgba(56,189,248,0.24)]"
+          initial={{ opacity: 0, x: 8 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
         >
+          <LiquidGlassButton
+            pill
+            variant="clear"
+            onClick={triggerDismiss}
+            className="min-h-[40px] px-5 py-2 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-300"
+          >
+            Skip
+          </LiquidGlassButton>
+        </motion.div>
+      </div>
+
+      {/* Centered Forest Theater Launch Frame */}
+      <motion.div
+        initial={{ opacity: 0, y: 14, scale: 0.96 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+        className="glass-panel relative z-10 w-full max-w-[min(92vw,560px)] rounded-3xl overflow-hidden"
+      >
+        <div className="relative w-full aspect-[16/10] bg-[#020f0c] overflow-hidden">
           {!forestFailed ? (
-            <div className="relative w-full h-full bg-[#020C16] overflow-hidden">
+            <>
               <img
                 src={FOREST_THEATER_IMAGE}
                 alt="Surround X 5.1 Forest Home Theater Spatial Stage"
@@ -331,36 +332,28 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
               />
               <div
                 aria-hidden="true"
-                className="absolute inset-0 pointer-events-none"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 48%, transparent 54%, rgba(2, 12, 22, 0.42) 100%)',
-                }}
+                className="absolute inset-0 bg-gradient-to-t from-[#02120f] via-transparent to-black/20 pointer-events-none"
               />
-            </div>
+            </>
           ) : (
-            <div className="w-full h-full px-6 py-12 flex flex-col items-center justify-center text-center bg-gradient-to-b from-[#0D111A] to-[#07090E]">
-              <p className="font-display text-3xl sm:text-4xl font-bold tracking-[0.18em] text-white">
-                SURROUND <span className="text-[#00F0FF]">X</span>
+            <div className="w-full h-full px-6 py-10 flex flex-col items-center justify-center text-center bg-[#02120f]">
+              <p className="font-display text-3xl font-bold tracking-tight text-white">
+                Surround <span className="text-cyan-400">X</span>
               </p>
-              <p className="mt-2 text-xs sm:text-sm tracking-[0.12em] text-cyan-100/80">
-                Audio Convert: Stereo to 5.1 Surround
+              <p className="mt-2 text-xs text-emerald-200/80">
+                Stereo to 5.1 Surround &amp; 8D Audio Studio
               </p>
             </div>
           )}
-        </motion.div>
+        </div>
 
-        {/* Smooth Glowing Wave Line Module */}
-        <motion.section
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.28, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
+        <section
           aria-label="Loading Surround X studio"
-          className="w-full max-w-[min(92vw,520px)] mx-auto rounded-2xl bg-[#07090E]/94 border border-cyan-400/20 px-4 pt-3 pb-3.5 shadow-[inset_0_1px_0_rgba(226,232,240,0.08),0_18px_42px_-16px_rgba(0,0,0,0.92)]"
+          className="px-5 sm:px-6 pt-3.5 pb-5 border-t border-emerald-400/15"
         >
           <div
             ref={canvasWrapRef}
-            className="relative w-full h-14 sm:h-16 min-w-0 max-w-full overflow-hidden"
+            className="relative w-full h-12 sm:h-14 min-w-0 max-w-full overflow-hidden"
             aria-hidden="true"
           >
             <canvas
@@ -370,53 +363,47 @@ export function SplashScreen({ onComplete }: SplashScreenProps) {
             />
           </div>
 
-          <div className="mt-2 min-h-[2rem] sm:min-h-[1.25rem] flex items-center justify-between gap-3 text-[11px] sm:text-xs">
+          <div className="mt-2 min-h-[1.5rem] flex items-center justify-between gap-3 text-xs">
             <div className="min-w-0 flex-1 overflow-hidden">
               <AnimatePresence mode="wait">
                 <motion.span
                   key={statusIndex}
-                  initial={{ opacity: 0, y: 4 }}
+                  initial={{ opacity: 0, y: 5 }}
                   animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                  exit={{ opacity: 0, y: -5 }}
+                  transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
                   data-testid="splash-status-text"
-                  className={`block font-medium tracking-wide leading-4 transition-colors duration-200 ${
+                  className={`block font-medium leading-snug truncate ${
                     statusIndex === LOADING_STATUS_STEPS.length - 1
-                      ? 'text-emerald-200'
-                      : 'text-cyan-100/90'
+                      ? 'text-emerald-300'
+                      : 'text-slate-100'
                   }`}
                 >
                   {LOADING_STATUS_STEPS[statusIndex].text}
                 </motion.span>
               </AnimatePresence>
             </div>
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-400 whitespace-nowrap shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#00F0FF] animate-badge-breathe" aria-hidden="true" />
-              <span>5.1 AC3</span>
+            <span className="font-mono tabular-nums text-[11px] text-cyan-300 whitespace-nowrap shrink-0">
+              5.1 AC3
             </span>
           </div>
 
-          <div className="relative mt-2 h-1.5 w-full rounded-full bg-[#0D111A] border border-cyan-400/15 overflow-hidden">
-            <div
-              className="relative h-full w-full origin-left bg-gradient-to-r from-[#00F0FF] via-[#38BDF8] to-[#A855F7] animate-[splash-bar_6.95s_cubic-bezier(0.22,1,0.36,1)_forwards] overflow-hidden"
-            >
+          <div className="relative mt-3 h-1.5 w-full rounded-full bg-[#010a08] overflow-hidden border border-emerald-500/20">
+            <div className="relative h-full w-full origin-left bg-gradient-to-r from-cyan-400 via-teal-400 to-emerald-400 animate-[splash-bar_6.95s_cubic-bezier(0.22,1,0.36,1)_forwards] overflow-hidden">
               <div className="absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-white/45 to-transparent animate-progress-shine" />
             </div>
           </div>
-        </motion.section>
-      </div>
+        </section>
+      </motion.div>
 
-      {/* Quiet Bottom Caption */}
-      <motion.footer
+      <motion.p
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        transition={{ duration: 0.28, delay: 0.14 }}
-        className="relative z-20 w-full max-w-5xl mx-auto px-4 sm:px-8 pb-4 sm:pb-5 text-center shrink-0"
+        transition={{ delay: 0.25, duration: 0.4 }}
+        className="relative z-20 mt-5 text-xs font-mono text-emerald-200/70 text-center"
       >
-        <p className="text-[11px] sm:text-xs text-slate-400/80 tracking-wide">
-          Stereo to 5.1 Surround · 48 kHz Mastering Engine
-        </p>
-      </motion.footer>
+        Stereo to 5.1 Surround · 48 kHz Mastering Engine
+      </motion.p>
     </main>
   );
 }

@@ -16,6 +16,7 @@ import {
   computeAdaptiveChunkDurationSec,
   computeChunkWindows,
   isFastInputSeekFormat,
+  parseAudioHeaderBytes,
 } from './audioHeader';
 import {
   buildFfmpegArgsForFormat,
@@ -33,9 +34,10 @@ let conversionInFlight = false;
 
 const TARGET_SAMPLE_RATE = 48000;
 const CHUNK_DURATION_SEC = 20;
-const MAX_DURATION_SEC = 1800; // 30 minutes via streaming chunks
-const MEMFS_FAST_WRITE_MAX_BYTES_DESKTOP = 128 * 1024 * 1024;
-const MEMFS_FAST_WRITE_MAX_BYTES_MOBILE = 64 * 1024 * 1024;
+const MAX_DURATION_SEC_DESKTOP = 5400; // 90 minutes via streaming chunks
+const MAX_DURATION_SEC_MOBILE = 3600; // 60 minutes on mobile devices
+const MEMFS_FAST_WRITE_MAX_BYTES_DESKTOP = 32 * 1024 * 1024;
+const MEMFS_FAST_WRITE_MAX_BYTES_MOBILE = 16 * 1024 * 1024;
 
 function isLikelyMobileDevice(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -142,7 +144,7 @@ class DspWorkerClient {
   }
 
   init(payload: {
-    mode: '5.1' | '8d';
+    mode: '5.1' | '8d' | '5.1-8d';
     isDiscrete6Ch: boolean;
     effectiveGains: Record<ChannelId, number>;
     upmixProfile: UpmixProfile;
@@ -401,6 +403,7 @@ function getMimeTypeForExport(
 ): string {
   switch (format) {
     case 'ac3':
+    case '8d-51-ac3':
       return 'audio/ac3';
     case 'dts':
       return 'audio/vnd.dts';
@@ -419,6 +422,8 @@ function getCodecLabel(
   switch (format) {
     case 'ac3':
       return `${bitrateKbps} kbps AC3`;
+    case '8d-51-ac3':
+      return `${bitrateKbps} kbps 5.1 8D AC3`;
     case 'dts':
       return '768 kbps DTS';
     case 'flac':
@@ -489,11 +494,15 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
   let ffmpeg: FFmpeg | null = null;
   let dspWorker: DspWorkerClient | null = null;
   let mountDir = '';
+  let concatMountDir = '';
   let fallbackRawName = '';
   let runId = '';
   let outExt = '';
   const procSegmentFiles: string[] = [];
+  const procSegmentBlobs: { name: string; blob: Blob }[] = [];
+  const decSegmentBlobs = new Map<string, Blob>();
   const tempDecodeSegmentFiles: string[] = [];
+  let probeLogs: string[] | null = null;
   let concatListFile = '';
   let virtualOutputName = '';
   let chunkDecWav = '';
@@ -503,6 +512,9 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
   const ffmpegLogListener = ({ message }: { message: string }) => {
     if (recentLogs.length >= 48) recentLogs.shift();
     recentLogs.push(message);
+    if (probeLogs && probeLogs.length < 240) {
+      probeLogs.push(message);
+    }
   };
 
   const attachFfmpegListeners = (instance: FFmpeg) => {
@@ -533,10 +545,18 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     signal?.addEventListener('abort', abortListener, { once: true });
 
     const is8dMode = exportFormat === '8d-spatial';
+    const is51Rotating8d = exportFormat === '8d-51-ac3';
+    const isAc3Output = exportFormat === 'ac3' || is51Rotating8d;
+    const workerMode: '5.1' | '8d' | '5.1-8d' = is8dMode
+      ? '8d'
+      : is51Rotating8d
+        ? '5.1-8d'
+        : '5.1';
     const is8dWavDirect = is8dMode && spatialContainer === 'wav';
     const mobileDevice = isLikelyMobileDevice();
-    const fastWebAudioMaxBytes = mobileDevice ? 24 * 1024 * 1024 : 64 * 1024 * 1024;
-    const fastWebAudioMaxDurationSec = mobileDevice ? 600 : 960;
+    const maxDurationSec = mobileDevice ? MAX_DURATION_SEC_MOBILE : MAX_DURATION_SEC_DESKTOP;
+    const fastWebAudioMaxBytes = mobileDevice ? 14 * 1024 * 1024 : 36 * 1024 * 1024;
+    const fastWebAudioMaxDurationSec = mobileDevice ? 240 : 900;
 
     const fileToMount =
       sourceFile instanceof File
@@ -549,25 +569,32 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     runId = Date.now().toString(36);
 
     const alwaysNativeBitstream = ext === 'ac3' || ext === 'dts';
+    const isVideoContainer =
+      ext === 'mp4' ||
+      ext === 'mov' ||
+      ext === 'mkv' ||
+      ext === 'webm' ||
+      ext === 'm4v';
     const skipWebAudioForHeavyContainer =
-      (ext === 'wav' && fileToMount.size > 24 * 1024 * 1024) ||
-      ((ext === 'mp4' || ext === 'mov' || ext === 'mkv' || ext === 'webm' || ext === 'm4v') &&
-        fileToMount.size > 32 * 1024 * 1024);
+      (ext === 'wav' && fileToMount.size > 18 * 1024 * 1024) ||
+      (isVideoContainer && fileToMount.size > 14 * 1024 * 1024);
     const canTryFastDecode =
       fileToMount.size > 0 &&
       fileToMount.size <= fastWebAudioMaxBytes &&
       !skipWebAudioForHeavyContainer &&
       (durationSec <= 0 || durationSec <= fastWebAudioMaxDurationSec) &&
-      (is8dMode || (sourceChannels < 6 && !alwaysNativeBitstream));
+      (is8dMode || is51Rotating8d || (sourceChannels < 6 && !alwaysNativeBitstream));
 
     onPhaseChange?.('loading-engine');
     emitProgress(4);
     pushStatus(
       canTryFastDecode
-        ? `Initializing fast decoder & ${exportFormat.toUpperCase()} worker...`
+        ? `Initializing fast decoder & ${is51Rotating8d ? '5.1 8D AC3' : exportFormat.toUpperCase()} worker...`
         : exportFormat === '8d-spatial'
-          ? 'Initializing linear WASM decoder & 8D DSP worker...'
-          : `Initializing FFmpeg WASM & ${exportFormat.toUpperCase()} streaming worker...`,
+          ? 'Initializing streaming WASM decoder & 8D DSP worker...'
+          : is51Rotating8d
+            ? 'Initializing streaming WASM decoder & 5.1 8D Rotating AC3 worker...'
+            : `Initializing zero-copy WASM & ${exportFormat.toUpperCase()} streaming worker...`,
     );
 
     dspWorker = new DspWorkerClient();
@@ -601,13 +628,15 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     onPhaseChange?.('preparing-audio');
     emitProgress(12);
 
-    const outputBlobParts: Uint8Array[] = [];
+    const outputBlobParts: BlobPart[] = [];
     let outputByteSize = 0;
     let totalRawPcmBytes = 0;
     let encodedBlockCount = 0;
 
     let useSeamlessConcat = false;
+    let useDirectWavIntermediateBlobs = false;
     let seamlessExpectedBlocks = 1;
+    let resolvedEffectiveDurationSec = durationSec > 0 ? durationSec : 60;
 
     const encodeProcessedBlock = async (
       processedBytes: Uint8Array,
@@ -615,8 +644,18 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     ): Promise<void> => {
       throwIfCancelled();
       if (is8dWavDirect) {
-        outputBlobParts.push(processedBytes);
+        outputBlobParts.push(new Blob([processedBytes as unknown as BlobPart]));
         totalRawPcmBytes += processedBytes.byteLength;
+        encodedBlockCount++;
+        return;
+      }
+
+      if (useSeamlessConcat && useDirectWavIntermediateBlobs) {
+        const segWavName = `proc_${runId}_${String(blockIndex).padStart(3, '0')}.wav`;
+        procSegmentBlobs.push({
+          name: segWavName,
+          blob: new Blob([processedBytes as unknown as BlobPart], { type: 'audio/wav' }),
+        });
         encodedBlockCount++;
         return;
       }
@@ -629,11 +668,6 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       if (useSeamlessConcat) {
         await ffmpeg.writeFile(chunkSegIn, processedBytes, { signal });
         const segFlacName = `proc_${runId}_${String(blockIndex).padStart(3, '0')}.flac`;
-        const compLevel = exportFormat === 'flac' && seamlessExpectedBlocks === 1
-          ? '1'
-          : seamlessExpectedBlocks > 8
-            ? '1'
-            : '0';
         const encExit = await ffmpeg.exec(
           [
             '-y',
@@ -646,7 +680,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
             '-c:a',
             'flac',
             '-compression_level',
-            compLevel,
+            exportFormat === 'flac' ? '1' : '0',
             '-ar',
             String(TARGET_SAMPLE_RATE),
             '-ac',
@@ -661,7 +695,15 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         if (encExit !== 0) {
           throw new Error(`FFmpeg lossless segment encoder returned exit code (${encExit}).`);
         }
-        procSegmentFiles.push(segFlacName);
+        const segFlacBytes = await ffmpeg.readFile(segFlacName, 'binary', { signal });
+        await ffmpeg.deleteFile(segFlacName).catch(() => undefined);
+        if (!(segFlacBytes instanceof Uint8Array) || segFlacBytes.byteLength === 0) {
+          throw new Error('FFmpeg produced an empty lossless audio segment.');
+        }
+        procSegmentBlobs.push({
+          name: segFlacName,
+          blob: new Blob([segFlacBytes as unknown as BlobPart], { type: 'audio/flac' }),
+        });
         encodedBlockCount++;
         return;
       }
@@ -703,7 +745,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         if (!(mp3Seg instanceof Uint8Array) || mp3Seg.byteLength === 0) {
           throw new Error('FFmpeg produced an empty 8D MP3 segment.');
         }
-        outputBlobParts.push(mp3Seg);
+        outputBlobParts.push(mp3Seg as unknown as BlobPart);
         outputByteSize += mp3Seg.byteLength;
         encodedBlockCount++;
         return;
@@ -732,21 +774,22 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       if (!(segOutBytes instanceof Uint8Array) || segOutBytes.byteLength === 0) {
         throw new Error(`FFmpeg produced an empty ${exportFormat.toUpperCase()} segment.`);
       }
-      if (encodedBlockCount === 0 && exportFormat === 'ac3' && !isValidAc3Bitstream(segOutBytes)) {
+      if (encodedBlockCount === 0 && isAc3Output && !isValidAc3Bitstream(segOutBytes)) {
         throw new Error('Output stream failed Dolby Digital AC3 syncword verification.');
       }
 
-      outputBlobParts.push(segOutBytes);
+      outputBlobParts.push(segOutBytes as unknown as BlobPart);
       outputByteSize += segOutBytes.byteLength;
       encodedBlockCount++;
     };
 
     if (fastAudio) {
       const resolvedDurationSec = fastAudio.durationSec;
+      resolvedEffectiveDurationSec = Math.min(maxDurationSec, resolvedDurationSec);
       const totalFrames = Math.min(
         fastAudio.left.length,
         fastAudio.right.length,
-        MAX_DURATION_SEC * TARGET_SAMPLE_RATE,
+        maxDurationSec * TARGET_SAMPLE_RATE,
       );
       const effectiveGains = computeEffectiveChannelGains(channels);
       const chunkDurationSec = computeAdaptiveChunkDurationSec(
@@ -764,7 +807,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
 
       await raceWithAbort(
         dspWorker.init({
-          mode: is8dMode ? '8d' : '5.1',
+          mode: workerMode,
           isDiscrete6Ch: false,
           effectiveGains,
           upmixProfile,
@@ -778,7 +821,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
 
       if (is8dMode) {
         onPhaseChange?.('processing-8d');
-      } else if (exportFormat === 'ac3') {
+      } else if (isAc3Output) {
         onPhaseChange?.('encoding-ac3');
       } else {
         onPhaseChange?.('encoding-output');
@@ -788,12 +831,17 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       chunkSegOut = `seg_out_${runId}.${is8dMode ? 'mp3' : outExt}`;
       seamlessExpectedBlocks = totalChunks;
       useSeamlessConcat = !is8dWavDirect && (exportFormat === 'flac' || totalChunks > 1);
+      const estFastPcmBytes = resolvedDurationSec * TARGET_SAMPLE_RATE * (is8dMode ? 4 : 12);
+      useDirectWavIntermediateBlobs =
+        useSeamlessConcat &&
+        exportFormat !== 'flac' &&
+        estFastPcmBytes <= (mobileDevice ? 260 * 1024 * 1024 : 1300 * 1024 * 1024);
 
       const startFastChunkDsp = (chunkIdx: number) => {
         const startFrame = chunkIdx * chunkFrames;
         const endFrame = Math.min(totalFrames, startFrame + chunkFrames);
         const isLast = chunkIdx === totalChunks - 1;
-        const shouldFadeEnd = isLast && resolvedDurationSec >= MAX_DURATION_SEC - 1;
+        const shouldFadeEnd = isLast && resolvedDurationSec >= maxDurationSec - 1;
         return dspWorker!.processFloatChunk(
           fastAudio!.left.subarray(startFrame, endFrame),
           fastAudio!.right.subarray(startFrame, endFrame),
@@ -848,76 +896,104 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       const safeMountFileName = `src_${runId}.${ext}`;
       let mountedViaWorkerFs = false;
 
-      const memfsFastLimit = mobileDevice
-        ? MEMFS_FAST_WRITE_MAX_BYTES_MOBILE
-        : MEMFS_FAST_WRITE_MAX_BYTES_DESKTOP;
-      if (fileToMount.size <= memfsFastLimit) {
+      // Zero-FFmpeg direct PCM16 slice check for heavy 48 kHz stereo WAV files
+      let directWavInfo: { dataOffset: number; dataSize: number } | null = null;
+      if (ext === 'wav' && fileToMount.size >= 48) {
         try {
-          fallbackRawName = `raw_${runId}.${ext}`;
-          const memBytes = sourceBytes
-            ? sourceBytes.slice()
-            : new Uint8Array(await raceWithAbort(fileToMount.arrayBuffer(), signal));
-          await ffmpeg.writeFile(fallbackRawName, memBytes, { signal });
-          inputPath = fallbackRawName;
-          pushStatus(
-            `Loaded ${(fileToMount.size / (1024 * 1024)).toFixed(1)} MB directly into WASM MEMFS for high-speed decoding`,
+          const hdrSlice = new Uint8Array(
+            await raceWithAbort(fileToMount.slice(0, Math.min(fileToMount.size, 8192)).arrayBuffer(), signal),
           );
-        } catch (memWriteErr) {
-          if (isAbortError(memWriteErr) || signal?.aborted) throw createAbortError();
-          fallbackRawName = '';
+          const parsedWav = parseAudioHeaderBytes(hdrSlice, sourceFilename, fileToMount.size);
+          if (
+            parsedWav.isPcm16Stereo48kWav &&
+            parsedWav.dataOffset !== undefined &&
+            parsedWav.dataSize !== undefined
+          ) {
+            directWavInfo = {
+              dataOffset: parsedWav.dataOffset,
+              dataSize: parsedWav.dataSize,
+            };
+          }
+        } catch {
+          directWavInfo = null;
         }
       }
 
-      if (!inputPath) {
-        try {
-          await ffmpeg.createDir(workerMountPath, { signal });
-          if (fileToMount instanceof File) {
-            await ffmpeg.mount(FFFSType.WORKERFS, { files: [fileToMount] }, workerMountPath);
-            inputPath = `${workerMountPath}/${fileToMount.name}`;
-          } else {
+      if (!directWavInfo) {
+        const memfsFastLimit = mobileDevice
+          ? MEMFS_FAST_WRITE_MAX_BYTES_MOBILE
+          : MEMFS_FAST_WRITE_MAX_BYTES_DESKTOP;
+        if (fileToMount.size <= memfsFastLimit) {
+          try {
+            fallbackRawName = `raw_${runId}.${ext}`;
+            const memBytes = sourceBytes
+              ? sourceBytes.slice()
+              : new Uint8Array(await raceWithAbort(fileToMount.arrayBuffer(), signal));
+            await ffmpeg.writeFile(fallbackRawName, memBytes, { signal });
+            inputPath = fallbackRawName;
+            pushStatus(
+              `Loaded ${(fileToMount.size / (1024 * 1024)).toFixed(1)} MB directly into WASM MEMFS for high-speed decoding`,
+            );
+          } catch (memWriteErr) {
+            if (isAbortError(memWriteErr) || signal?.aborted) throw createAbortError();
+            fallbackRawName = '';
+          }
+        }
+
+        if (!inputPath) {
+          try {
+            await ffmpeg.createDir(workerMountPath, { signal });
             await ffmpeg.mount(
               FFFSType.WORKERFS,
               { blobs: [{ name: safeMountFileName, data: fileToMount }] },
               workerMountPath,
             );
             inputPath = `${workerMountPath}/${safeMountFileName}`;
+            mountDir = workerMountPath;
+            mountedViaWorkerFs = true;
+            pushStatus(
+              `Mounted ${(fileToMount.size / (1024 * 1024)).toFixed(1)} MB via zero-copy WORKERFS stream`,
+            );
+          } catch (mountErr) {
+            console.warn('[Surround X][WORKERFS] Falling back to MEMFS write:', mountErr);
+            fallbackRawName = `raw_${runId}.${ext}`;
+            const bytesToWrite = sourceBytes
+              ? sourceBytes.slice()
+              : new Uint8Array(await raceWithAbort(fileToMount.arrayBuffer(), signal));
+            await ffmpeg.writeFile(fallbackRawName, bytesToWrite, { signal });
+            inputPath = fallbackRawName;
           }
-          mountDir = workerMountPath;
-          mountedViaWorkerFs = true;
-          pushStatus(
-            `Mounted stream via WORKERFS (${(fileToMount.size / (1024 * 1024)).toFixed(1)} MB zero-copy)`,
-          );
-        } catch (mountErr) {
-          console.warn('[Surround X][WORKERFS] Falling back to MEMFS write:', mountErr);
-          fallbackRawName = `raw_${runId}.${ext}`;
-          const bytesToWrite = sourceBytes
-            ? sourceBytes.slice()
-            : new Uint8Array(await raceWithAbort(fileToMount.arrayBuffer(), signal));
-          await ffmpeg.writeFile(fallbackRawName, bytesToWrite, { signal });
-          inputPath = fallbackRawName;
         }
       }
 
       // Probe stream metadata if browser metadata duration wasn't already resolved
-      let resolvedDurationSec = durationSec;
-      let resolvedSourceChannels = sourceChannels;
-      if (resolvedDurationSec <= 0) {
-        await ffmpeg.exec(['-i', inputPath], -1, { signal }).catch(() => 1);
-        throwIfCancelled();
-        const probed = parseProbeMetadataFromLogs(recentLogs);
-        if (probed.durationSec && probed.durationSec > 0) {
-          resolvedDurationSec = probed.durationSec;
-        }
-        if (probed.sourceChannels && probed.sourceChannels > 0) {
-          resolvedSourceChannels = probed.sourceChannels;
+      let resolvedDurationSec = directWavInfo
+        ? directWavInfo.dataSize / (TARGET_SAMPLE_RATE * 4)
+        : durationSec;
+      let resolvedSourceChannels = directWavInfo ? 2 : sourceChannels;
+      if (resolvedDurationSec <= 0 && inputPath) {
+        probeLogs = [];
+        try {
+          await ffmpeg.exec(['-i', inputPath], -1, { signal }).catch(() => 1);
+          throwIfCancelled();
+          const probed = parseProbeMetadataFromLogs(probeLogs);
+          if (probed.durationSec && probed.durationSec > 0) {
+            resolvedDurationSec = probed.durationSec;
+          }
+          if (probed.sourceChannels && probed.sourceChannels > 0) {
+            resolvedSourceChannels = probed.sourceChannels;
+          }
+        } finally {
+          probeLogs = null;
         }
       }
       if (resolvedDurationSec <= 0) {
         resolvedDurationSec = CHUNK_DURATION_SEC;
       }
 
-      const effectiveDurationSec = Math.min(MAX_DURATION_SEC, resolvedDurationSec);
-      const isDiscrete6Ch = !is8dMode && resolvedSourceChannels >= 6;
+      const effectiveDurationSec = Math.min(maxDurationSec, resolvedDurationSec);
+      resolvedEffectiveDurationSec = effectiveDurationSec;
+      const isDiscrete6Ch = !is8dMode && !is51Rotating8d && resolvedSourceChannels >= 6;
       const decodeChannels = isDiscrete6Ch ? 6 : 2;
       const adaptiveChunkSec = computeAdaptiveChunkDurationSec(
         fileToMount.size,
@@ -928,13 +1004,13 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       const windows = computeChunkWindows(
         effectiveDurationSec,
         adaptiveChunkSec,
-        MAX_DURATION_SEC,
+        maxDurationSec,
       );
       const effectiveGains = computeEffectiveChannelGains(channels);
 
       await raceWithAbort(
         dspWorker.init({
-          mode: is8dMode ? '8d' : '5.1',
+          mode: workerMode,
           isDiscrete6Ch,
           effectiveGains,
           upmixProfile,
@@ -948,18 +1024,24 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       chunkSegIn = `seg_in_${runId}.wav`;
       chunkSegOut = `seg_out_${runId}.${is8dMode ? 'mp3' : outExt}`;
 
-      const useLinearSegmentedPass = windows.length > 1 && !isFastInputSeekFormat(ext);
+      const estOutPcmBytes = effectiveDurationSec * TARGET_SAMPLE_RATE * (is8dMode ? 4 : 12);
+      const maxDirectWavOutBytes = mobileDevice ? 260 * 1024 * 1024 : 1300 * 1024 * 1024;
+      useDirectWavIntermediateBlobs = exportFormat !== 'flac' && estOutPcmBytes <= maxDirectWavOutBytes;
+
+      const useLinearSegmentedPass = !directWavInfo && windows.length > 1 && !isFastInputSeekFormat(ext);
 
       if (useLinearSegmentedPass) {
         // O(N) linear single-pass demux/decode into compact segments (eliminates O(N^2) output seeking)
+        const estStereoPcmBytes = effectiveDurationSec * TARGET_SAMPLE_RATE * 4;
         const useFlacSegments =
-          isDiscrete6Ch || (mobileDevice ? effectiveDurationSec > 480 : effectiveDurationSec > 900);
+          isDiscrete6Ch ||
+          estStereoPcmBytes > (mobileDevice ? 80 * 1024 * 1024 : 160 * 1024 * 1024);
         const segExt = useFlacSegments ? 'flac' : 'wav';
         const segPrefix = `segdec_${runId}_`;
         const segPattern = `${segPrefix}%03d.${segExt}`;
 
         pushStatus(
-          `Decoding ${Math.round(effectiveDurationSec)}s ${ext.toUpperCase()} linearly in single pass (${adaptiveChunkSec}s ${useFlacSegments ? 'FLAC-0' : 'PCM'} segments · ${decodeChannels}ch @ 48 kHz)...`,
+          `Decoding ${Math.round(effectiveDurationSec)}s ${ext.toUpperCase()} linearly (${adaptiveChunkSec}s ${useFlacSegments ? 'FLAC-0' : 'fast PCM'} segments · ${decodeChannels}ch @ 48 kHz)...`,
         );
         emitProgress(15);
 
@@ -974,7 +1056,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           if (frac > 0.02) {
             const elapsedSeg = performance.now() - segPassStart;
             const estDecodeRemMs = (elapsedSeg / frac) * (1 - frac);
-            const estEncodeMs = Math.max(2000, elapsedSeg * (is8dWavDirect ? 0.5 : 1.8));
+            const estEncodeMs = Math.max(2000, elapsedSeg * (is8dWavDirect ? 0.5 : 1.4));
             emitProgress(15 + frac * 19, Math.round(estDecodeRemMs + estEncodeMs));
           }
         };
@@ -1038,9 +1120,22 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           throw new Error('FFmpeg linear decoder produced no audio segments.');
         }
 
+        // Evict decode segments out of 32-bit WASM MEMFS into browser Blobs before DSP/encode
+        // so decode and encode memory footprints never stack inside WebAssembly.Memory.
+        if (segFiles.length > 2) {
+          for (const segName of segFiles) {
+            throwIfCancelled();
+            const bytes = await ffmpeg.readFile(segName, 'binary', { signal });
+            await ffmpeg.deleteFile(segName).catch(() => undefined);
+            if (bytes instanceof Uint8Array && bytes.byteLength > 0) {
+              decSegmentBlobs.set(segName, new Blob([bytes as unknown as BlobPart]));
+            }
+          }
+        }
+
         if (is8dMode) {
           onPhaseChange?.('processing-8d');
-        } else if (exportFormat === 'ac3') {
+        } else if (isAc3Output) {
           onPhaseChange?.('encoding-ac3');
         } else {
           onPhaseChange?.('encoding-output');
@@ -1059,9 +1154,19 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           const stepStart = performance.now();
           const segName = segFiles[i];
           const isLast = i === segFiles.length - 1;
+          const evictedBlob = decSegmentBlobs.get(segName);
+          if (evictedBlob) {
+            decSegmentBlobs.delete(segName);
+          }
 
           let rawWavBytes: Uint8Array;
           if (useFlacSegments) {
+            if (evictedBlob) {
+              const evictedArr = new Uint8Array(
+                await raceWithAbort(evictedBlob.arrayBuffer(), signal),
+              );
+              await ffmpeg.writeFile(segName, evictedArr, { signal });
+            }
             const decExit = await ffmpeg.exec(
               [
                 '-y',
@@ -1096,8 +1201,12 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
               rawWavBytes = readRes;
             }
           } else {
-            const readRes = await ffmpeg.readFile(segName, 'binary', { signal });
-            await ffmpeg.deleteFile(segName).catch(() => undefined);
+            const readRes = evictedBlob
+              ? new Uint8Array(await raceWithAbort(evictedBlob.arrayBuffer(), signal))
+              : await ffmpeg.readFile(segName, 'binary', { signal });
+            if (!evictedBlob) {
+              await ffmpeg.deleteFile(segName).catch(() => undefined);
+            }
             if (!(readRes instanceof Uint8Array) || readRes.byteLength <= 44) {
               if (i === 0) {
                 throw new Error('FFmpeg produced an empty intermediate PCM stream.');
@@ -1108,7 +1217,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
             }
           }
 
-          const shouldFadeEnd = isLast && resolvedDurationSec >= MAX_DURATION_SEC - 1;
+          const shouldFadeEnd = isLast && resolvedDurationSec >= maxDurationSec - 1;
           const emitRawPcm = is8dMode && spatialContainer === 'wav';
 
           // Overlap DSP worker on segment i concurrently with FFmpeg encoding of segment i-1
@@ -1147,18 +1256,23 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           await encodeProcessedBlock(prevProcessedBytes, prevIdx);
           prevProcessedBytes = null;
         }
-        emitProgress(35 + progressSpan, exportFormat === 'flac' ? 1000 : 0);
+        const tailAssemblyEtaMs = useSeamlessConcat
+          ? Math.max(1200, Math.round(effectiveDurationSec * (is8dMode ? 22 : exportFormat === 'dts' ? 45 : 28)))
+          : 0;
+        emitProgress(35 + progressSpan, tailAssemblyEtaMs);
         throwIfCancelled();
       } else {
-        // O(1) input-seek path (WAV / FLAC / M4A / MP4 / AIFF) or single-block short stream
+        // O(1) direct WAV slice or O(1) FFmpeg input-seek path (WAV / FLAC / AIFF) or single-block short stream
         pushStatus(
-          `Streaming ${windows.length} ${windows.length === 1 ? 'block' : 'blocks'} (${Math.round(effectiveDurationSec)}s · ${decodeChannels}ch @ 48 kHz)${mountedViaWorkerFs ? ' [WORKERFS]' : ' [MEMFS]'}`,
+          directWavInfo
+            ? `Direct PCM streaming ${windows.length} ${windows.length === 1 ? 'block' : 'blocks'} (${Math.round(effectiveDurationSec)}s · zero-decode fast path)`
+            : `Streaming ${windows.length} ${windows.length === 1 ? 'block' : 'blocks'} (${Math.round(effectiveDurationSec)}s · ${decodeChannels}ch @ 48 kHz)${mountedViaWorkerFs ? ' [WORKERFS]' : ' [MEMFS]'}`,
         );
         emitProgress(16);
 
         if (is8dMode) {
           onPhaseChange?.('processing-8d');
-        } else if (exportFormat === 'ac3') {
+        } else if (isAc3Output) {
           onPhaseChange?.('encoding-ac3');
         } else {
           onPhaseChange?.('encoding-output');
@@ -1178,40 +1292,74 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           const isLast = i === windows.length - 1;
           const decodeDur = isLast ? win.durationSec + 8 : win.durationSec;
 
-          const decArgs = buildFfmpegChunkDecodeArgs({
-            inputPath,
-            outputWavPath: chunkDecWav,
-            startSec: win.startSec,
-            durationSec: decodeDur,
-            targetSampleRate: TARGET_SAMPLE_RATE,
-            decodeChannels,
-            inputExt: ext,
-          });
-
-          const decExit = await ffmpeg.exec(decArgs, -1, { signal });
-          if (decExit !== 0) {
-            if (i > 0) {
-              await ffmpeg.deleteFile(chunkDecWav).catch(() => undefined);
-              break;
-            }
-            throw new Error(`FFmpeg could not decode input audio container (exit code ${decExit}).`);
-          }
-
-          const rawWavBytes = await ffmpeg.readFile(chunkDecWav, 'binary', { signal });
-          await ffmpeg.deleteFile(chunkDecWav).catch(() => undefined);
-
-          if (!(rawWavBytes instanceof Uint8Array) || rawWavBytes.byteLength <= 44) {
-            if (i > 0) {
-              if (prevProcessedBytes) {
-                await encodeProcessedBlock(prevProcessedBytes, prevIdx);
-                prevProcessedBytes = null;
+          let rawWavBytes: Uint8Array;
+          if (directWavInfo) {
+            const dataEnd = directWavInfo.dataOffset + directWavInfo.dataSize;
+            const byteStart =
+              directWavInfo.dataOffset + Math.round(win.startSec * TARGET_SAMPLE_RATE) * 4;
+            const sliceLen = isLast
+              ? Math.max(0, dataEnd - byteStart)
+              : Math.min(
+                  Math.max(0, dataEnd - byteStart),
+                  Math.round(win.durationSec * TARGET_SAMPLE_RATE) * 4,
+                );
+            const alignedLen = sliceLen - (sliceLen % 4);
+            if (alignedLen <= 0) {
+              if (i > 0) {
+                if (prevProcessedBytes) {
+                  await encodeProcessedBlock(prevProcessedBytes, prevIdx);
+                  prevProcessedBytes = null;
+                }
+                break;
               }
-              break;
+              throw new Error('WAV file contains no readable PCM frames.');
             }
-            throw new Error('FFmpeg produced an empty intermediate PCM stream.');
+            const pcmBuf = await raceWithAbort(
+              fileToMount.slice(byteStart, byteStart + alignedLen).arrayBuffer(),
+              signal,
+            );
+            const hdr = buildStereoWavHeaderBytes(alignedLen, TARGET_SAMPLE_RATE);
+            const wavChunk = new Uint8Array(44 + alignedLen);
+            wavChunk.set(hdr, 0);
+            wavChunk.set(new Uint8Array(pcmBuf), 44);
+            rawWavBytes = wavChunk;
+          } else {
+            const decArgs = buildFfmpegChunkDecodeArgs({
+              inputPath,
+              outputWavPath: chunkDecWav,
+              startSec: win.startSec,
+              durationSec: decodeDur,
+              targetSampleRate: TARGET_SAMPLE_RATE,
+              decodeChannels,
+              inputExt: ext,
+            });
+
+            const decExit = await ffmpeg.exec(decArgs, -1, { signal });
+            if (decExit !== 0) {
+              if (i > 0) {
+                await ffmpeg.deleteFile(chunkDecWav).catch(() => undefined);
+                break;
+              }
+              throw new Error(`FFmpeg could not decode input audio container (exit code ${decExit}).`);
+            }
+
+            const readWav = await ffmpeg.readFile(chunkDecWav, 'binary', { signal });
+            await ffmpeg.deleteFile(chunkDecWav).catch(() => undefined);
+
+            if (!(readWav instanceof Uint8Array) || readWav.byteLength <= 44) {
+              if (i > 0) {
+                if (prevProcessedBytes) {
+                  await encodeProcessedBlock(prevProcessedBytes, prevIdx);
+                  prevProcessedBytes = null;
+                }
+                break;
+              }
+              throw new Error('FFmpeg produced an empty intermediate PCM stream.');
+            }
+            rawWavBytes = readWav;
           }
 
-          const shouldFadeEnd = isLast && resolvedDurationSec >= MAX_DURATION_SEC - 1;
+          const shouldFadeEnd = isLast && resolvedDurationSec >= maxDurationSec - 1;
           const emitRawPcm = is8dMode && spatialContainer === 'wav';
 
           // Overlap DSP worker on block i concurrently with FFmpeg encoding of block i-1
@@ -1250,7 +1398,10 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           await encodeProcessedBlock(prevProcessedBytes, prevIdx);
           prevProcessedBytes = null;
         }
-        emitProgress(16 + progressSpan, exportFormat === 'flac' ? 1000 : 0);
+        const tailAssemblyEtaMs = useSeamlessConcat
+          ? Math.max(1200, Math.round(effectiveDurationSec * (is8dMode ? 22 : exportFormat === 'dts' ? 45 : 28)))
+          : 0;
+        emitProgress(16 + progressSpan, tailAssemblyEtaMs);
         throwIfCancelled();
       }
     }
@@ -1266,28 +1417,70 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         ffmpeg = await raceWithAbort(getLoadedFfmpeg(), signal);
         attachFfmpegListeners(ffmpeg);
       }
-      if (procSegmentFiles.length === 0) {
+      // Unmount source input before final assembly to maximize available WASM resources
+      if (fallbackRawName) {
+        await ffmpeg.deleteFile(fallbackRawName).catch(() => undefined);
+        fallbackRawName = '';
+      }
+      if (mountDir) {
+        await ffmpeg.unmount(mountDir).catch(() => undefined);
+        await ffmpeg.deleteDir(mountDir).catch(() => undefined);
+        mountDir = '';
+      }
+
+      if (procSegmentBlobs.length === 0) {
         throw new Error(`FFmpeg finished without writing any ${exportFormat.toUpperCase()} audio blocks.`);
       }
 
-      if (exportFormat === 'flac' && procSegmentFiles.length === 1) {
-        const singleBytes = await ffmpeg.readFile(procSegmentFiles[0], 'binary', { signal });
-        await ffmpeg.deleteFile(procSegmentFiles[0]).catch(() => undefined);
-        if (!(singleBytes instanceof Uint8Array) || singleBytes.byteLength === 0) {
+      if (exportFormat === 'flac' && procSegmentBlobs.length === 1) {
+        const singleBlob = procSegmentBlobs[0].blob;
+        procSegmentBlobs.length = 0;
+        if (singleBlob.size === 0) {
           throw new Error('FFmpeg produced an empty FLAC stream.');
         }
-        outputBlobParts.push(singleBytes);
-        outputByteSize = singleBytes.byteLength;
+        outputBlobParts.push(singleBlob);
+        outputByteSize = singleBlob.size;
       } else {
         const finalExt = is8dMode ? 'mp3' : outExt;
         virtualOutputName = `output_${runId}.${finalExt}`;
+        const concatDirCandidate = `/concat_${runId}`;
+        let mountedConcat = false;
+
+        try {
+          await ffmpeg.createDir(concatDirCandidate, { signal });
+          await ffmpeg.mount(
+            FFFSType.WORKERFS,
+            {
+              blobs: procSegmentBlobs.map((seg) => ({
+                name: seg.name,
+                data: seg.blob,
+              })),
+            },
+            concatDirCandidate,
+          );
+          concatMountDir = concatDirCandidate;
+          mountedConcat = true;
+        } catch (concatMountErr) {
+          console.warn('[Surround X][WORKERFS] Concat mount failed, using MEMFS fallback:', concatMountErr);
+          await ffmpeg.deleteDir(concatDirCandidate).catch(() => undefined);
+          for (const seg of procSegmentBlobs) {
+            const bytes = new Uint8Array(await raceWithAbort(seg.blob.arrayBuffer(), signal));
+            await ffmpeg.writeFile(seg.name, bytes, { signal });
+            procSegmentFiles.push(seg.name);
+          }
+        }
 
         let inputArgs: string[];
-        if (procSegmentFiles.length === 1) {
-          inputArgs = ['-i', procSegmentFiles[0]];
+        if (procSegmentBlobs.length === 1) {
+          const singlePath = mountedConcat
+            ? `${concatMountDir}/${procSegmentBlobs[0].name}`
+            : procSegmentBlobs[0].name;
+          inputArgs = ['-i', singlePath];
         } else {
           concatListFile = `plist_${runId}.txt`;
-          const concatManifest = procSegmentFiles.map((f) => `file '${f}'`).join('\n');
+          const concatManifest = procSegmentBlobs
+            .map((seg) => `file '${mountedConcat ? `${concatMountDir}/${seg.name}` : seg.name}'`)
+            .join('\n');
           await ffmpeg.writeFile(concatListFile, new TextEncoder().encode(concatManifest), { signal });
           inputArgs = ['-f', 'concat', '-safe', '0', '-i', concatListFile];
         }
@@ -1307,7 +1500,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
             '-ac',
             '2',
           ];
-        } else if (exportFormat === 'ac3') {
+        } else if (isAc3Output) {
           codecArgs = [
             '-vn',
             '-c:a',
@@ -1341,7 +1534,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
             '-c:a',
             'flac',
             '-compression_level',
-            '1',
+            '2',
             '-ar',
             String(TARGET_SAMPLE_RATE),
             '-ac',
@@ -1359,7 +1552,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           virtualOutputName,
         ];
         const baseConcatPct = Math.max(highestProgress, 84);
-        const targetDurSec = Math.max(1, durationSec > 0 ? durationSec : 60);
+        const targetDurSec = Math.max(1, resolvedEffectiveDurationSec);
         const concatStart = performance.now();
         const concatProgressListener = ({ progress, time }: { progress?: number; time?: number }) => {
           let frac = 0;
@@ -1382,6 +1575,12 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
           ffmpeg.off('progress', concatProgressListener);
         }
 
+        if (concatMountDir) {
+          await ffmpeg.unmount(concatMountDir).catch(() => undefined);
+          await ffmpeg.deleteDir(concatMountDir).catch(() => undefined);
+          concatMountDir = '';
+        }
+        procSegmentBlobs.length = 0;
         for (const f of procSegmentFiles) {
           await ffmpeg.deleteFile(f).catch(() => undefined);
         }
@@ -1398,10 +1597,10 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
         if (!(mergedOut instanceof Uint8Array) || mergedOut.byteLength === 0) {
           throw new Error(`FFmpeg produced an empty assembled ${exportFormat.toUpperCase()} file.`);
         }
-        if (exportFormat === 'ac3' && !isValidAc3Bitstream(mergedOut)) {
+        if (isAc3Output && !isValidAc3Bitstream(mergedOut)) {
           throw new Error('Output stream failed Dolby Digital AC3 syncword verification.');
         }
-        outputBlobParts.push(mergedOut);
+        outputBlobParts.push(new Blob([mergedOut as unknown as BlobPart]));
         outputByteSize = mergedOut.byteLength;
       }
     }
@@ -1413,7 +1612,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     let finalBlobParts = outputBlobParts;
     if (is8dMode && spatialContainer === 'wav') {
       const header = buildStereoWavHeaderBytes(totalRawPcmBytes, TARGET_SAMPLE_RATE);
-      finalBlobParts = [header, ...outputBlobParts];
+      finalBlobParts = [header as unknown as BlobPart, ...outputBlobParts];
       outputByteSize = header.byteLength + totalRawPcmBytes;
     }
 
@@ -1427,7 +1626,13 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
 
     const elapsedMs = Math.round(performance.now() - startedAt);
     pushStatus(
-      `Verified ${is8dMode ? '8D Spatial' : `5.1 ${exportFormat.toUpperCase()}`} output: ${outputFilename} (${outputByteSize.toLocaleString()} B in ${elapsedMs} ms)`,
+      `Verified ${
+        is8dMode
+          ? '8D Spatial'
+          : is51Rotating8d
+            ? '5.1 8D Rotating AC3'
+            : `5.1 ${exportFormat.toUpperCase()}`
+      } output: ${outputFilename} (${outputByteSize.toLocaleString()} B in ${elapsedMs} ms)`,
     );
 
     return {
@@ -1438,7 +1643,7 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
       format: exportFormat,
       codecLabel: getCodecLabel(exportFormat, spatialContainer, bitrateKbps),
       bitrateKbps:
-        exportFormat === 'ac3'
+        isAc3Output
           ? bitrateKbps
           : exportFormat === 'dts'
             ? 768
@@ -1471,7 +1676,14 @@ export async function convertAudioToAc3(options: ConvertOptions): Promise<Conver
     }
     dspWorker?.terminate();
     detachFfmpegListeners(ffmpeg);
+    decSegmentBlobs.clear();
+    procSegmentBlobs.length = 0;
+    probeLogs = null;
     if (ffmpeg && ffmpeg.loaded && !signal?.aborted) {
+      if (concatMountDir) {
+        await ffmpeg.unmount(concatMountDir).catch(() => undefined);
+        await ffmpeg.deleteDir(concatMountDir).catch(() => undefined);
+      }
       if (mountDir) {
         await ffmpeg.unmount(mountDir).catch(() => undefined);
         await ffmpeg.deleteDir(mountDir).catch(() => undefined);

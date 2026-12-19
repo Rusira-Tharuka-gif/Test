@@ -37,8 +37,9 @@ test('sanitizeDownloadFilename removes path traversal and invalid filesystem cha
   assert.equal(sanitizeDownloadFilename('NoExtension', 'wav'), 'NoExtension.wav');
 });
 
-test('resolveExportMimeType returns proper MIME types for AC3, DTS, FLAC, and 8D MP3/WAV', () => {
+test('resolveExportMimeType returns proper MIME types for AC3, DTS, FLAC, 5.1 8D AC3, and 8D MP3/WAV', () => {
   assert.equal(resolveExportMimeType('ac3'), 'audio/ac3');
+  assert.equal(resolveExportMimeType('8d-51-ac3'), 'audio/ac3');
   assert.equal(resolveExportMimeType('dts'), 'audio/vnd.dts');
   assert.equal(resolveExportMimeType('flac'), 'audio/flac');
   assert.equal(resolveExportMimeType('8d-spatial', 'mp3'), 'audio/mpeg');

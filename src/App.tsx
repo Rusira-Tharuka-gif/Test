@@ -4,15 +4,18 @@ import { BackdropStage } from './components/BackdropStage';
 import { ConverterStudio } from './components/ConverterStudio';
 import { SplashScreen } from './components/SplashScreen';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import { LiquidGlassDefs } from './components/LiquidGlassButton';
+import type { ExportFormat } from './utils/audioTypes';
 
 type AppStage = 'splash' | 'welcome' | 'studio';
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>(() => {
-    if (typeof window === 'undefined') return 'splash';
+    if (typeof window === 'undefined') return 'studio';
     const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') return 'studio';
+    if (params.get('studio') === '1') return 'studio';
     if (params.get('welcome') === '1') return 'welcome';
+    if (params.get('splash') === '0') return 'studio';
     return 'splash';
   });
 
@@ -22,23 +25,42 @@ export default function App() {
     return params.get('demo') === '1' ? 1 : 0;
   });
 
+  const [initialExportFormat, setInitialExportFormat] = useState<ExportFormat>(() => {
+    if (typeof window === 'undefined') return 'ac3';
+    const params = new URLSearchParams(window.location.search);
+    const fmt = params.get('format');
+    if (fmt === '8d-51-ac3' || fmt === '8d-spatial' || fmt === 'dts' || fmt === 'flac' || fmt === 'ac3') {
+      return fmt;
+    }
+    return 'ac3';
+  });
+
   const handleSplashComplete = useCallback(() => {
     setStage((prev) => (prev === 'splash' ? 'welcome' : prev));
   }, []);
 
   const handleEnterStudio = useCallback(() => {
     setDemoRequestKey(0);
+    setInitialExportFormat('ac3');
     setStage('studio');
   }, []);
 
   const handleLaunchWithDemo = useCallback(() => {
     setDemoRequestKey((k) => k + 1);
+    setInitialExportFormat('ac3');
+    setStage('studio');
+  }, []);
+
+  const handleLaunch51Rotating8D = useCallback(() => {
+    setDemoRequestKey(0);
+    setInitialExportFormat('8d-51-ac3');
     setStage('studio');
   }, []);
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="relative min-h-[100dvh] w-full bg-[#07090E] text-slate-100">
+      <div className="relative min-h-[100dvh] w-full bg-[#03070e] text-slate-100">
+        <LiquidGlassDefs />
         <BackdropStage />
 
         <AnimatePresence mode="wait">
@@ -64,6 +86,7 @@ export default function App() {
               <WelcomeScreen
                 onEnterStudio={handleEnterStudio}
                 onLaunchWithDemo={handleLaunchWithDemo}
+                onLaunch51Rotating8D={handleLaunch51Rotating8D}
               />
             </motion.div>
           )}
@@ -78,6 +101,7 @@ export default function App() {
             >
               <ConverterStudio
                 demoRequestKey={demoRequestKey}
+                initialExportFormat={initialExportFormat}
                 onReturnWelcome={() => setStage('welcome')}
               />
             </motion.div>

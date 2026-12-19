@@ -33,6 +33,7 @@ import {
   processStereoTo8dBinaural,
   sanitizeInputExtension,
   softLimit95,
+  Streaming51Rotating8D,
   Streaming8DBinaural,
   StreamingMatrixUpmix51,
   wrapAzimuth180,
@@ -220,13 +221,13 @@ test('matrixUpmixStereoToSixChannels separates hard-left, hard-right, center, an
     return (2 * Math.hypot(re, im)) / len;
   };
 
-  // Center (C) isolates 700 Hz lead vocal while rejecting 100 Hz beat and 9 kHz hi-hat
+  // Center (C) uses full-range DPLII-style Mid steering: carries 700 Hz lead vocal + 100 Hz beat/kick + 9 kHz hi-hat air
   const cVocal = measureToneAmp(mixSep[2], 700);
   const cBeat = measureToneAmp(mixSep[2], 100);
   const cHat = measureToneAmp(mixSep[2], 9000);
   assert.ok(cVocal > 0.30, `Expected strong 700 Hz lead vocal in Center (got ${cVocal})`);
-  assert.ok(cBeat < 0.08, `Expected 100 Hz beat excluded from Center (got ${cBeat})`);
-  assert.ok(cHat < 0.03, `Expected 9 kHz hi-hat excluded from Center (got ${cHat})`);
+  assert.ok(cBeat > 0.09, `Expected 100 Hz beat/kick present in full-range Center (> 0.09, got ${cBeat})`);
+  assert.ok(cHat > 0.04, `Expected 9 kHz hi-hat/air present in full-range Center (> 0.04, got ${cHat})`);
 
   // Front L/R (FL/FR) preserve 100 Hz beat, 1200 Hz stereo music/reverb, and 9 kHz hi-hat while canceling 700 Hz centered vocal
   const flVocal = measureToneAmp(mixSep[0], 700);
@@ -234,9 +235,9 @@ test('matrixUpmixStereoToSixChannels separates hard-left, hard-right, center, an
   const flMusic = measureToneAmp(mixSep[0], 1200);
   const flHat = measureToneAmp(mixSep[0], 9000);
   assert.ok(flVocal < 0.05, `Expected 700 Hz lead vocal canceled from FL (< 0.05, got ${flVocal})`);
-  assert.ok(flBeat > 0.16, `Expected 100 Hz beat preserved in FL (> 0.16, got ${flBeat})`);
+  assert.ok(flBeat > 0.12, `Expected 100 Hz beat preserved in FL (> 0.12, got ${flBeat})`);
   assert.ok(flMusic > 0.15, `Expected 1200 Hz stereo music/reverb preserved in FL (> 0.15, got ${flMusic})`);
-  assert.ok(flHat > 0.10, `Expected 9 kHz hi-hat preserved in FL (> 0.10, got ${flHat})`);
+  assert.ok(flHat > 0.08, `Expected 9 kHz hi-hat preserved in FL (> 0.08, got ${flHat})`);
 
   // Rear Surrounds (SL/SR) carry stereo ambient reverb/echoes (1200 Hz) while rejecting dry centered vocals (700 Hz) and dry kick (100 Hz)
   const slVocal = measureToneAmp(mixSep[4], 700);
@@ -899,5 +900,178 @@ test('hot -0.3 dBFS mastered vocals + bass + stereo mix produce crackle-free Cen
     }
     assert.ok(peak <= 0.95, `Expected ${label} peak <= 0.95, got ${peak}`);
     assert.equal(d2Spikes, 0, `Expected zero crackle/zipper spikes in ${label}, got ${d2Spikes}`);
+  }
+});
+
+test('dynamic centered vocals + shifting stereo accompaniment keep Center channel linear and free of zipper crackle', () => {
+  const sr = 48000;
+  const n = sr * 3;
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    const ramp = Math.min(1, t / 0.05);
+    const vocal = ramp * (0.62 * Math.sin(2 * Math.PI * 350 * t) + 0.25 * Math.sin(2 * Math.PI * 1400 * t));
+    const wide = ramp * 0.28 * (0.5 + 0.5 * Math.sin(2 * Math.PI * 2.5 * t)) * Math.sin(2 * Math.PI * 260 * t);
+    left[i] = Math.max(-0.96, Math.min(0.96, vocal + wide));
+    right[i] = Math.max(-0.96, Math.min(0.96, vocal - wide));
+  }
+
+  const upmix = new StreamingMatrixUpmix51(computeEffectiveChannelGains(INITIAL_CHANNELS), 'cinema-pro', sr);
+  const wav = upmix.processRangeToWavBytes(left, right, 0, n, sr, new Float64Array(6), false);
+  const dec = decodePcmWavToChannels(wav);
+
+  const cArr = dec.channels[2];
+  let cPeak = 0;
+  let cMaxD2 = 0;
+  for (let i = 2400; i < cArr.length; i++) {
+    const abs = Math.abs(cArr[i]);
+    if (abs > cPeak) cPeak = abs;
+    const d2 = Math.abs(cArr[i] - 2 * cArr[i - 1] + cArr[i - 2]);
+    if (d2 > cMaxD2) cMaxD2 = d2;
+  }
+  assert.ok(cPeak < 0.78, `Expected calibrated Center headroom (< 0.78 linear threshold), got ${cPeak}`);
+  assert.ok(cMaxD2 < 0.02, `Expected zero zipper/AM crackle in Center channel (maxD2=${cMaxD2})`);
+});
+
+test('full-range Center channel (C) carries centered kick/beat, vocals, and snare/hi-hat air cleanly', () => {
+  const sr = 48000;
+  const n = sr; // 1.0s
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+
+  // 1) Centered 105 Hz kick/beat body ONLY (no vocal in mid band!)
+  const kickL = new Float32Array(n);
+  const kickR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = Math.sin((2 * Math.PI * 105 * i) / sr) * 0.7;
+    kickL[i] = s;
+    kickR[i] = s;
+  }
+  const kickMix = matrixUpmixStereoToSixChannels(kickL, kickR, gains, 'cinema-pro', sr);
+  const kickRms = computeSixChannelRmsSummary(kickMix);
+  assert.ok(kickRms.C > 0.22, `Expected centered 105 Hz kick/beat punch in Center (> 0.22, got ${kickRms.C})`);
+
+  // 2) Centered 8 kHz snare crack / hi-hat air ONLY
+  const airL = new Float32Array(n);
+  const airR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = Math.sin((2 * Math.PI * 8000 * i) / sr) * 0.6;
+    airL[i] = s;
+    airR[i] = s;
+  }
+  const airMix = matrixUpmixStereoToSixChannels(airL, airR, gains, 'cinema-pro', sr);
+  const airRms = computeSixChannelRmsSummary(airMix);
+  assert.ok(airRms.C > 0.16, `Expected centered 8 kHz snare/hi-hat air in Center (> 0.16, got ${airRms.C})`);
+
+  // 3) Anti-phase wide 105 Hz bass stays out of Center
+  const wideBassL = new Float32Array(n);
+  const wideBassR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = Math.sin((2 * Math.PI * 105 * i) / sr) * 0.6;
+    wideBassL[i] = s;
+    wideBassR[i] = -s;
+  }
+  const wideBassMix = matrixUpmixStereoToSixChannels(wideBassL, wideBassR, gains, 'cinema-pro', sr);
+  const wideBassRms = computeSixChannelRmsSummary(wideBassMix);
+  assert.ok(wideBassRms.C < 0.02, `Expected anti-phase wide bass rejected from Center (< 0.02, got ${wideBassRms.C})`);
+});
+
+test('8d-51-ac3 builds proper filename and 6-channel 48 kHz Dolby Digital AC3 FFmpeg args', () => {
+  assert.equal(buildOutputFilename('track.wav', '8d-51-ac3'), 'track_5.1_8D_Rotating.ac3');
+  assert.equal(buildOutputFilename('my song.mp3', '8d-51-ac3'), 'my_song_5.1_8D_Rotating.ac3');
+
+  const args = buildFfmpegArgsForFormat('in.wav', 'out.ac3', '8d-51-ac3', { bitrateKbps: 640 });
+  assert.ok(args.includes('ac3'), `Expected ac3 codec in ${args.join(' ')}`);
+  assert.ok(args.includes('640k'), `Expected 640k bitrate in ${args.join(' ')}`);
+  assert.ok(args.includes('48000'), `Expected 48000 Hz in ${args.join(' ')}`);
+  assert.ok(args.includes('6'), `Expected 6 channels in ${args.join(' ')}`);
+});
+
+test('Streaming51Rotating8D orbits clockwise C -> FR -> SR -> SL -> FL with steady grounded LFE bass', () => {
+  const sr = 48000;
+  const orbitSec = 5.0; // 1.0 second per speaker segment
+  const totalFrames = sr * orbitSec;
+  const left = new Float32Array(totalFrames);
+  const right = new Float32Array(totalFrames);
+
+  // Mixed 60 Hz sub-bass + 500 Hz main tone
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sr;
+    const sample = 0.42 * Math.sin(2 * Math.PI * 60 * t) + 0.42 * Math.sin(2 * Math.PI * 500 * t);
+    left[i] = sample;
+    right[i] = sample;
+  }
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const proc = new Streaming51Rotating8D(gains, orbitSec, sr);
+  const wav = proc.processRangeToWavBytes(left, right, 0, totalFrames, sr, new Float64Array(6), false);
+  const dec = decodePcmWavToChannels(wav);
+  assert.equal(dec.channels.length, 6, 'Expected 6 discrete output channels');
+
+  const segOrder = [
+    { name: 'C', chIdx: 2 },
+    { name: 'FR', chIdx: 1 },
+    { name: 'SR', chIdx: 5 },
+    { name: 'SL', chIdx: 4 },
+    { name: 'FL', chIdx: 0 },
+  ] as const;
+
+  const rmsWindow = (arr: Float32Array, start: number, end: number) => {
+    let sum = 0;
+    for (let i = start; i < end; i++) sum += arr[i] * arr[i];
+    return Math.sqrt(sum / Math.max(1, end - start));
+  };
+
+  // Sample middle 0.2s of each 1.0s segment (centered around speaker peak? No, segment i ramps A->B,
+  // so check near start of segment i where speaker A is dominant!)
+  const lfeRmsList: number[] = [];
+  for (let s = 0; s < 5; s++) {
+    const segStart = s * sr;
+    const winStart = segStart + Math.round(sr * 0.04);
+    const winEnd = segStart + Math.round(sr * 0.14);
+
+    const chRms = [
+      rmsWindow(dec.channels[0], winStart, winEnd), // FL
+      rmsWindow(dec.channels[1], winStart, winEnd), // FR
+      rmsWindow(dec.channels[2], winStart, winEnd), // C
+      rmsWindow(dec.channels[3], winStart, winEnd), // LFE
+      rmsWindow(dec.channels[4], winStart, winEnd), // SL
+      rmsWindow(dec.channels[5], winStart, winEnd), // SR
+    ];
+
+    const expectedIdx = segOrder[s].chIdx;
+    const mainCandidates = [0, 1, 2, 4, 5];
+    let maxIdx = mainCandidates[0];
+    for (const idx of mainCandidates) {
+      if (chRms[idx] > chRms[maxIdx]) maxIdx = idx;
+    }
+    assert.equal(
+      maxIdx,
+      expectedIdx,
+      `Segment ${s} expected dominant speaker ${segOrder[s].name} (ch ${expectedIdx}), got ch ${maxIdx} (rms: ${chRms.map((v) => v.toFixed(3)).join(', ')})`,
+    );
+    lfeRmsList.push(chRms[3]);
+  }
+
+  // LFE subwoofer bass must remain strong and steady across all 5 segments
+  const minLfe = Math.min(...lfeRmsList);
+  const maxLfe = Math.max(...lfeRmsList);
+  assert.ok(minLfe > 0.2, `Expected steady strong LFE bass (> 0.20), got min=${minLfe.toFixed(3)}`);
+  assert.ok(maxLfe - minLfe < 0.08, `Expected steady LFE variance (< 0.08), got ${lfeRmsList.map((v) => v.toFixed(3)).join(', ')}`);
+
+  // Bounded <= 0.95 and zero zipper/crackle spikes across all 6 channels
+  for (let ch = 0; ch < 6; ch++) {
+    const arr = dec.channels[ch];
+    let peak = 0;
+    let d2Spikes = 0;
+    for (let i = 2; i < arr.length; i++) {
+      const a = Math.abs(arr[i]);
+      if (a > peak) peak = a;
+      const d2 = Math.abs(arr[i] - 2 * arr[i - 1] + arr[i - 2]);
+      if (d2 > 0.03) d2Spikes++;
+    }
+    assert.ok(peak <= 0.95, `Expected 5.1 8D ch ${ch} peak <= 0.95, got ${peak}`);
+    assert.equal(d2Spikes, 0, `Expected zero crackle spikes in 5.1 8D ch ${ch}, got ${d2Spikes}`);
   }
 });
