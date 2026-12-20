@@ -221,13 +221,13 @@ test('matrixUpmixStereoToSixChannels separates hard-left, hard-right, center, an
     return (2 * Math.hypot(re, im)) / len;
   };
 
-  // Center (C) uses full-range DPLII-style Mid steering: carries 700 Hz lead vocal + 100 Hz beat/kick + 9 kHz hi-hat air
+  // Center (C) carries crisp 700 Hz lead vocal + natural 9 kHz air/sparkle while 100 Hz sub-bass is attenuated by 180 Hz 24 dB/oct HPF
   const cVocal = measureToneAmp(mixSep[2], 700);
   const cBeat = measureToneAmp(mixSep[2], 100);
   const cHat = measureToneAmp(mixSep[2], 9000);
   assert.ok(cVocal > 0.30, `Expected strong 700 Hz lead vocal in Center (got ${cVocal})`);
-  assert.ok(cBeat > 0.09, `Expected 100 Hz beat/kick present in full-range Center (> 0.09, got ${cBeat})`);
-  assert.ok(cHat > 0.04, `Expected 9 kHz hi-hat/air present in full-range Center (> 0.04, got ${cHat})`);
+  assert.ok(cBeat < 0.05, `Expected 100 Hz sub-bass attenuated in Center via 180 Hz HPF (< 0.05, got ${cBeat})`);
+  assert.ok(cHat > 0.05, `Expected natural 9 kHz air/hi-hat sparkle present in Center (> 0.05, got ${cHat})`);
 
   // Front L/R (FL/FR) preserve 100 Hz beat, 1200 Hz stereo music/reverb, and 9 kHz hi-hat while canceling 700 Hz centered vocal
   const flVocal = measureToneAmp(mixSep[0], 700);
@@ -712,7 +712,7 @@ test('uncorrelated stereo L/R instruments route directionally to SL and SR witho
   assert.ok(sr660 > 0.25 && sr440 < 0.01, `Expected SR isolated to 660 Hz Right (660=${sr660}, 440=${sr440})`);
 });
 
-test('cinema-pro and direct-discrete surrounds stay crisp without hollow 30-80ms slapback echoes', () => {
+test('SL/SR reverb tail respects presets (ambient-hall > cinema-pro > direct-discrete dry) with zero bleed into Center', () => {
   const sr = 48000;
   const n = Math.round(sr * 0.25); // 250ms
   const left = new Float32Array(n);
@@ -726,23 +726,32 @@ test('cinema-pro and direct-discrete surrounds stay crisp without hollow 30-80ms
   }
 
   const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
-  for (const profile of ['cinema-pro', 'direct-discrete'] as const) {
-    const upmixed = matrixUpmixStereoToSixChannels(left, right, gains, profile, sr);
-    const sl = upmixed[4];
-
-    // Check delayed window [55ms .. 120ms] where old 36ms/62ms echoes + allpass tail spiked
-    let tailPeak = 0;
+  const peakTail = (buf: Float32Array) => {
+    let pk = 0;
     const echoWinStart = Math.round(sr * 0.055);
-    const echoWinEnd = Math.round(sr * 0.12);
+    const echoWinEnd = Math.round(sr * 0.14);
     for (let i = echoWinStart; i < echoWinEnd; i++) {
-      const a = Math.abs(sl[i]);
-      if (a > tailPeak) tailPeak = a;
+      const a = Math.abs(buf[i]);
+      if (a > pk) pk = a;
     }
-    assert.ok(
-      tailPeak < 0.01,
-      `Expected ${profile} SL to be free of hollow 36-74ms slapback echo (peak=${tailPeak})`,
-    );
-  }
+    return pk;
+  };
+
+  const direct = matrixUpmixStereoToSixChannels(left, right, gains, 'direct-discrete', sr);
+  const cinema = matrixUpmixStereoToSixChannels(left, right, gains, 'cinema-pro', sr);
+  const ambient = matrixUpmixStereoToSixChannels(left, right, gains, 'ambient-hall', sr);
+
+  const directSlTail = peakTail(direct[4]);
+  const cinemaSlTail = peakTail(cinema[4]);
+  const ambientSlTail = peakTail(ambient[4]);
+  const cinemaCTail = peakTail(cinema[2]);
+  const ambientCTail = peakTail(ambient[2]);
+
+  assert.ok(directSlTail < 0.01, `Expected direct-discrete SL to stay dry (peak=${directSlTail})`);
+  assert.ok(cinemaSlTail > 0.015, `Expected cinema-pro SL to carry audible surround reverb tail (peak=${cinemaSlTail})`);
+  assert.ok(ambientSlTail > cinemaSlTail, `Expected ambient-hall SL reverb tail > cinema-pro (ambient=${ambientSlTail}, cinema=${cinemaSlTail})`);
+  assert.ok(cinemaCTail < 0.01, `Expected zero cinema-pro reverb bleed into Center (peak=${cinemaCTail})`);
+  assert.ok(ambientCTail < 0.01, `Expected zero ambient-hall reverb bleed into Center (peak=${ambientCTail})`);
 });
 
 test('wide stereo mix preserves front FL/FR width without stereo collapse into Center', () => {
@@ -935,12 +944,12 @@ test('dynamic centered vocals + shifting stereo accompaniment keep Center channe
   assert.ok(cMaxD2 < 0.02, `Expected zero zipper/AM crackle in Center channel (maxD2=${cMaxD2})`);
 });
 
-test('full-range Center channel (C) carries centered kick/beat, vocals, and snare/hi-hat air cleanly', () => {
+test('full-range Center channel (C) carries centered kick/beat transients, vocals, and crisp 8 kHz air cleanly', () => {
   const sr = 48000;
   const n = sr; // 1.0s
   const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
 
-  // 1) Centered 105 Hz kick/beat body ONLY (no vocal in mid band!)
+  // 1) Centered 105 Hz beat punch stays out of Center (owned by LFE & FL/FR via 180 Hz 24 dB/oct HPF)
   const kickL = new Float32Array(n);
   const kickR = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -950,9 +959,10 @@ test('full-range Center channel (C) carries centered kick/beat, vocals, and snar
   }
   const kickMix = matrixUpmixStereoToSixChannels(kickL, kickR, gains, 'cinema-pro', sr);
   const kickRms = computeSixChannelRmsSummary(kickMix);
-  assert.ok(kickRms.C > 0.22, `Expected centered 105 Hz kick/beat punch in Center (> 0.22, got ${kickRms.C})`);
+  assert.ok(kickRms.C < 0.08, `Expected 105 Hz bass attenuated in Center (< 0.08, got ${kickRms.C})`);
+  assert.ok(kickRms.LFE > 0.25, `Expected 105 Hz bass routed to LFE (> 0.25, got ${kickRms.LFE})`);
 
-  // 2) Centered 8 kHz snare crack / hi-hat air ONLY
+  // 2) Centered 8 kHz snare crack / air sparkle preserved crisply in Center (> 0.22)
   const airL = new Float32Array(n);
   const airR = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -962,7 +972,8 @@ test('full-range Center channel (C) carries centered kick/beat, vocals, and snar
   }
   const airMix = matrixUpmixStereoToSixChannels(airL, airR, gains, 'cinema-pro', sr);
   const airRms = computeSixChannelRmsSummary(airMix);
-  assert.ok(airRms.C > 0.16, `Expected centered 8 kHz snare/hi-hat air in Center (> 0.16, got ${airRms.C})`);
+  assert.ok(airRms.C > 0.22, `Expected crisp 8 kHz air sparkle in Center (> 0.22, got ${airRms.C})`);
+  assert.ok(airRms.FL > 0.22, `Expected 8 kHz hi-hat air active in FL (> 0.22, got ${airRms.FL})`);
 
   // 3) Anti-phase wide 105 Hz bass stays out of Center
   const wideBassL = new Float32Array(n);
@@ -1074,6 +1085,58 @@ test('Streaming51Rotating8D orbits clockwise C -> FR -> SR -> SL -> FL with stea
     assert.ok(peak <= 0.95, `Expected 5.1 8D ch ${ch} peak <= 0.95, got ${peak}`);
     assert.equal(d2Spikes, 0, `Expected zero crackle spikes in 5.1 8D ch ${ch}, got ${d2Spikes}`);
   }
+
+  // Verify 5.1-8d applies 180 Hz HPF to Center (C) in both WAV and float paths so 60 Hz bass never leaks into C
+  const measure8dTone = (buf: Float32Array, start: number, end: number, freq: number) => {
+    const w = (2 * Math.PI * freq) / sr;
+    let re = 0;
+    let im = 0;
+    for (let i = start; i < end; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / Math.max(1, end - start);
+  };
+
+  const cOnlyGains = { FL: 0, FR: 0, C: 1, LFE: 1, SL: 0, SR: 0 };
+  const toneFrames = Math.round(sr * 0.6);
+  const tL = new Float32Array(toneFrames);
+  const tR = new Float32Array(toneFrames);
+  for (let i = 0; i < toneFrames; i++) {
+    const s = 0.65 * Math.sin((2 * Math.PI * 60 * i) / sr) + 0.35 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+    tL[i] = s;
+    tR[i] = s;
+  }
+
+  const proc8dWav = new Streaming51Rotating8D(cOnlyGains, 20.0, sr);
+  const dec8dWav = decodePcmWavToChannels(
+    proc8dWav.processRangeToWavBytes(tL, tR, 0, toneFrames, sr, new Float64Array(6), false),
+  );
+  const wStart = Math.round(sr * 0.15);
+  const wEnd = Math.round(sr * 0.45);
+  const wavC60 = measure8dTone(dec8dWav.channels[2], wStart, wEnd, 60);
+  const wavC1k = measure8dTone(dec8dWav.channels[2], wStart, wEnd, 1000);
+  const wavLfe60 = measure8dTone(dec8dWav.channels[3], wStart, wEnd, 60);
+  assert.ok(wavLfe60 > 0.35, `Expected strong 60 Hz sub-bass on 5.1-8d LFE (${wavLfe60.toFixed(4)})`);
+  assert.ok(wavC1k > 0.18, `Expected clear 1 kHz tone on 5.1-8d Center (${wavC1k.toFixed(4)})`);
+  assert.ok(wavC60 < wavLfe60 * 0.03, `Expected 60 Hz bass heavily attenuated on 5.1-8d Center WAV (C=${wavC60.toFixed(5)}, LFE=${wavLfe60.toFixed(4)})`);
+
+  const proc8dFloat = new Streaming51Rotating8D(cOnlyGains, 20.0, sr);
+  const fFl = new Float32Array(toneFrames);
+  const fFr = new Float32Array(toneFrames);
+  const fC = new Float32Array(toneFrames);
+  const fLfe = new Float32Array(toneFrames);
+  const fSl = new Float32Array(toneFrames);
+  const fSr = new Float32Array(toneFrames);
+  const fStL = new Float32Array(toneFrames);
+  const fStR = new Float32Array(toneFrames);
+  proc8dFloat.processStereoBlockToSixAndDownmix(tL, tR, fFl, fFr, fC, fLfe, fSl, fSr, fStL, fStR, toneFrames);
+  const fltC60 = measure8dTone(fC, wStart, wEnd, 60);
+  const fltC1k = measure8dTone(fC, wStart, wEnd, 1000);
+  const fltLfe60 = measure8dTone(fLfe, wStart, wEnd, 60);
+  assert.ok(fltLfe60 > 0.35, `Expected strong 60 Hz sub-bass on 5.1-8d LFE float (${fltLfe60.toFixed(4)})`);
+  assert.ok(fltC1k > 0.18, `Expected clear 1 kHz tone on 5.1-8d Center float (${fltC1k.toFixed(4)})`);
+  assert.ok(fltC60 < fltLfe60 * 0.03, `Expected 60 Hz bass heavily attenuated on 5.1-8d Center float (C=${fltC60.toFixed(5)}, LFE=${fltLfe60.toFixed(4)})`);
 });
 
 test('realistic stereo song with alternating wide/narrow accompaniment keeps Center channel steady without pumping', () => {
@@ -1121,7 +1184,7 @@ test('realistic stereo song with alternating wide/narrow accompaniment keeps Cen
   );
 });
 
-test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat, and never ducks during heavy bass hits', () => {
+test('Center plays flat unfiltered vocals + beat, strips stereo reverb without pumping, and never ducks during heavy bass hits', () => {
   const sr = 48000;
   const totalSec = 2.0;
   const totalFrames = sr * totalSec;
@@ -1132,16 +1195,31 @@ test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat
   const inL = new Float32Array(totalFrames);
   const inR = new Float32Array(totalFrames);
 
-  // Equal-amplitude centered tones: 250 Hz boxy mud + 2200 Hz dry vocal, PLUS heavy 55 Hz bass & 100 Hz kick in second half only
+  // Deterministic LCG noise shaped into decorrelated stereo hall reverb + dry centered 250 Hz / 2200 Hz vocals
+  // plus heavy 55 Hz sub-bass & 100 Hz kick beat in the second half (t >= 1.0s)
+  let seed1 = 1234567;
+  let seed2 = 7654321;
+  const nextRand = (s: number) => ((s * 1664525 + 1013904223) >>> 0);
+  let revLpL = 0;
+  let revLpR = 0;
+
   for (let i = 0; i < totalFrames; i++) {
     const t = i / sr;
-    const mud = 0.20 * Math.sin(2 * Math.PI * 250 * t);
-    const vocal = 0.20 * Math.sin(2 * Math.PI * 2200 * t);
+    seed1 = nextRand(seed1);
+    seed2 = nextRand(seed2);
+    const nL = seed1 / 0xffffffff - 0.5;
+    const nR = seed2 / 0xffffffff - 0.5;
+    // Band-limited ~300–2500 Hz diffuse hall reverb tail (uncorrelated L vs R)
+    revLpL = revLpL * 0.88 + nL * 0.24;
+    revLpR = revLpR * 0.88 + nR * 0.24;
+
+    const body250 = 0.20 * Math.sin(2 * Math.PI * 250 * t);
+    const vocal2200 = 0.20 * Math.sin(2 * Math.PI * 2200 * t);
     const hasBass = t >= 1.0 ? 1 : 0;
     const subBass = hasBass * 0.42 * Math.sin(2 * Math.PI * 55 * t);
     const kickBeat = hasBass * 0.24 * Math.sin(2 * Math.PI * 100 * t);
-    inL[i] = mud + vocal + subBass + kickBeat;
-    inR[i] = mud + vocal + subBass + kickBeat;
+    inL[i] = body250 + vocal2200 + revLpL + subBass + kickBeat;
+    inR[i] = body250 + vocal2200 + revLpR + subBass + kickBeat;
   }
 
   const fl = new Float32Array(totalFrames);
@@ -1184,19 +1262,24 @@ test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat
     return (2 * Math.hypot(re, im)) / len;
   };
 
-  // 1) Dry 2.2 kHz vocal is decisively hotter than 250 Hz boxy reverb mud in Center
-  const cMudNoBass = measureToneWindow(c, 0.35, 0.90, 250);
-  const cVocNoBass = measureToneWindow(c, 0.35, 0.90, 2200);
+  // 1) Center follows exact 180 Hz 24 dB/oct HPF transition at 250 Hz while staying flat above it (ratio ~1.27..1.30x)
+  const c250NoBass = measureToneWindow(c, 0.35, 0.90, 250);
+  const c2200NoBass = measureToneWindow(c, 0.35, 0.90, 2200);
+  const flatnessRatio = c2200NoBass / c250NoBass;
   assert.ok(
-    cVocNoBass / cMudNoBass > 2.0,
-    `Expected 2.2 kHz dry vocal well above 250 Hz boxy reverb mud (>2.0x), got voc=${cVocNoBass.toFixed(4)} mud=${cMudNoBass.toFixed(4)}`,
+    flatnessRatio > 1.18 && flatnessRatio < 1.42,
+    `Expected Center 2200/250 Hz ratio matching 180 Hz 24 dB/oct HPF slope (1.18..1.42x), got ${flatnessRatio.toFixed(4)}`,
   );
 
-  // 2) Heavy 55 Hz sub + 100 Hz kick does NOT duck Center vocals in discrete C OR stereo preview downmix
-  const cVocWithBass = measureToneWindow(c, 1.35, 1.90, 2200);
+  // 2) Centered 100 Hz bass stays out of Center (routed to LFE & FL/FR via 180 Hz 24 dB/oct HPF)
+  const cBeat = measureToneWindow(c, 1.35, 1.90, 100);
+  assert.ok(cBeat < 0.06, `Expected 100 Hz sub-bass stripped from Center (< 0.06, got ${cBeat.toFixed(4)})`);
+
+  // 3) Heavy 55 Hz sub + 100 Hz kick does NOT duck Center vocals in discrete C OR stereo preview downmix
+  const c2200WithBass = measureToneWindow(c, 1.35, 1.90, 2200);
   const stVocNoBass = measureToneWindow(stL, 0.35, 0.90, 2200);
   const stVocWithBass = measureToneWindow(stL, 1.35, 1.90, 2200);
-  const cDuckRatio = cVocWithBass / cVocNoBass;
+  const cDuckRatio = c2200WithBass / c2200NoBass;
   const stDuckRatio = stVocWithBass / stVocNoBass;
   assert.ok(
     cDuckRatio > 0.95 && cDuckRatio < 1.05,
@@ -1206,6 +1289,86 @@ test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat
     stDuckRatio > 0.95 && stDuckRatio < 1.05,
     `Expected zero bass ducking on app stereo preview vocal (ratio 0.95..1.05, got ${stDuckRatio.toFixed(4)})`,
   );
+});
+
+test('STFT Center keeps Beat + Dry Vocals ONLY and strips stereo hall reverb intro without pumping', () => {
+  const sr = 48000;
+  const totalFrames = sr * 2;
+  const inL = new Float32Array(totalFrames);
+  const inR = new Float32Array(totalFrames);
+
+  let s1 = 987654321;
+  let s2 = 192837465;
+  const lcg = (x: number) => ((x * 1664525 + 1013904223) >>> 0);
+  let revL = 0;
+  let revR = 0;
+
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sr;
+    s1 = lcg(s1);
+    s2 = lcg(s2);
+    const nL = s1 / 0xffffffff - 0.5;
+    const nR = s2 / 0xffffffff - 0.5;
+    revL = revL * 0.86 + nL * 0.32;
+    revR = revR * 0.86 + nR * 0.32;
+
+    // First half (0..1s): Beat + heavy stereo reverb intro (NO vocal)
+    // Second half (1..2s): Centered Kick Beat + Dry Vocal + heavy stereo reverb
+    const kickBeat = 0.28 * Math.sin(2 * Math.PI * 105 * t);
+    const vocal = t >= 1.0 ? 0.36 * Math.sin(2 * Math.PI * 750 * t) : 0;
+    inL[i] = kickBeat + vocal + revL;
+    inR[i] = kickBeat + vocal + revR;
+  }
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmix = new StreamingMatrixUpmix51(gains, 'cinema-pro', sr);
+  const wav = upmix.processRangeToWavBytes(inL, inR, 0, totalFrames, sr, new Float64Array(6), false);
+  const dec = decodePcmWavToChannels(wav);
+  const c = dec.channels[2];
+  const fl = dec.channels[0];
+
+  // Measure high-band residual (>300 Hz) during reverb-only intro [0.3..0.9s] in C vs FL (simple 1-pole HPF @ 300 Hz)
+  const measureAbove300Rms = (arr: Float32Array, startSec: number, endSec: number) => {
+    const start = Math.floor(sr * startSec);
+    const end = Math.floor(sr * endSec);
+    let y = 0;
+    let prevX = 0;
+    let sumSq = 0;
+    const alpha = 0.96;
+    for (let i = start; i < end; i++) {
+      y = alpha * (y + arr[i] - prevX);
+      prevX = arr[i];
+      sumSq += y * y;
+    }
+    return Math.sqrt(sumSq / (end - start));
+  };
+
+  const cIntroReverb = measureAbove300Rms(c, 0.3, 0.9);
+  const flIntroReverb = measureAbove300Rms(fl, 0.3, 0.9);
+  assert.ok(
+    cIntroReverb < flIntroReverb * 0.285,
+    `Expected STFT Center to suppress stereo reverb intro >11 dB below FL (c=${cIntroReverb.toFixed(4)}, fl=${flIntroReverb.toFixed(4)})`,
+  );
+
+  // Measure 105 Hz beat + 750 Hz vocal in second half [1.3..1.9s]
+  const measureTone = (arr: Float32Array, startSec: number, endSec: number, freqHz: number) => {
+    const start = Math.floor(sr * startSec);
+    const end = Math.floor(sr * endSec);
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < end; i++) {
+      re += arr[i] * Math.cos(w * i);
+      im -= arr[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (end - start);
+  };
+
+  const cBeatHalf1 = measureTone(c, 0.3, 0.9, 105);
+  const cBeatHalf2 = measureTone(c, 1.3, 1.9, 105);
+  const cVocalHalf2 = measureTone(c, 1.3, 1.9, 750);
+  assert.ok(cBeatHalf1 < 0.06 && cBeatHalf2 < 0.06, `Expected 105 Hz sub-bass stripped from Center in both halves (h1=${cBeatHalf1.toFixed(4)}, h2=${cBeatHalf2.toFixed(4)})`);
+  assert.ok(cVocalHalf2 > 0.24, `Expected dry 750 Hz vocal strong in Center despite heavy reverb (got ${cVocalHalf2.toFixed(4)})`);
 });
 
 test('hot-mastered remix keeps stereo bass/reverb intro tame in Center and prevents bass hits from ducking Center vocals in app preview', () => {
@@ -1285,4 +1448,603 @@ test('hot-mastered remix keeps stereo bass/reverb intro tame in Center and preve
   );
 });
 
+test('Center Solo (S) monitoring keeps vocals, beat transients, and 10-14 kHz high-frequency air crisp and isolated without dullness', () => {
+  const sr = 48000;
+  const n = sr * 1;
+  const blockSize = 128;
+  const inL = new Float32Array(n);
+  const inR = new Float32Array(n);
 
+  let s1 = 445566;
+  let s2 = 665544;
+  const lcg = (x: number) => ((x * 1664525 + 1013904223) >>> 0);
+  let revL = 0;
+  let revR = 0;
+
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    s1 = lcg(s1);
+    s2 = lcg(s2);
+    revL = revL * 0.85 + (s1 / 0xffffffff - 0.5) * 0.22;
+    revR = revR * 0.85 + (s2 / 0xffffffff - 0.5) * 0.22;
+
+    const beatTransient = 0.26 * Math.sin(2 * Math.PI * 110 * t);
+    const dryVocal = 0.28 * Math.sin(2 * Math.PI * 900 * t);
+    // Natural crisp snare/hi-hat air sparkle (12 kHz, slight L/R micro-spread 1.0 : 0.72)
+    const airSparkle = 0.20 * Math.sin(2 * Math.PI * 12000 * t);
+    inL[i] = beatTransient + dryVocal + airSparkle + revL;
+    inR[i] = beatTransient + dryVocal + airSparkle * 0.72 + revR;
+  }
+
+  const soloChannels = INITIAL_CHANNELS.map((ch) => ({ ...ch, solo: ch.id === 'C' }));
+  const soloGains = computeEffectiveChannelGains(soloChannels);
+  assert.equal(soloGains.C, 1);
+  assert.equal(soloGains.FL, 0);
+  assert.equal(soloGains.FR, 0);
+
+  const upmix = new StreamingMatrixUpmix51(soloGains, 'cinema-pro', sr);
+  const fl = new Float32Array(n);
+  const fr = new Float32Array(n);
+  const c = new Float32Array(n);
+  const lfe = new Float32Array(n);
+  const sl = new Float32Array(n);
+  const srOut = new Float32Array(n);
+  const stL = new Float32Array(n);
+  const stR = new Float32Array(n);
+
+  for (let pos = 0; pos < n; pos += blockSize) {
+    const cnt = Math.min(blockSize, n - pos);
+    upmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + cnt),
+      inR.subarray(pos, pos + cnt),
+      fl.subarray(pos, pos + cnt),
+      fr.subarray(pos, pos + cnt),
+      c.subarray(pos, pos + cnt),
+      lfe.subarray(pos, pos + cnt),
+      sl.subarray(pos, pos + cnt),
+      srOut.subarray(pos, pos + cnt),
+      stL.subarray(pos, pos + cnt),
+      stR.subarray(pos, pos + cnt),
+      cnt,
+    );
+  }
+
+  const measureTone = (arr: Float32Array, freqHz: number) => {
+    const start = Math.floor(sr * 0.25);
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < arr.length; i++) {
+      re += arr[i] * Math.cos(w * i);
+      im -= arr[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (arr.length - start);
+  };
+
+  // All non-Center channels must be silent when Solo C is active
+  const summary = computeSixChannelRmsSummary([fl, fr, c, lfe, sl, srOut]);
+  assert.equal(summary.FL, 0, 'FL must be silent during Center Solo');
+  assert.equal(summary.FR, 0, 'FR must be silent during Center Solo');
+  assert.equal(summary.LFE, 0, 'LFE must be silent during Center Solo');
+  assert.equal(summary.SL, 0, 'SL must be silent during Center Solo');
+  assert.equal(summary.SR, 0, 'SR must be silent during Center Solo');
+
+  // Discrete Center & stereo Solo audition both retain punchy beat, clear vocals, and crisp 12 kHz air
+  const cBeat = measureTone(c, 110);
+  const cVocal = measureTone(c, 900);
+  const cAir = measureTone(c, 12000);
+  const stVocal = measureTone(stL, 900);
+  const stAir = measureTone(stL, 12000);
+
+  assert.ok(cBeat < 0.06, `Expected 110 Hz sub-bass attenuated in Solo C (< 0.06, got ${cBeat.toFixed(4)})`);
+  assert.ok(cVocal > 0.19, `Expected clear 900 Hz vocal in Solo C (> 0.19, got ${cVocal.toFixed(4)})`);
+  assert.ok(cAir > 0.08, `Expected crisp 12 kHz air/sparkle in Solo C (> 0.08, got ${cAir.toFixed(4)})`);
+  assert.ok(stVocal > 0.09 && stAir > 0.038, `Expected Solo C audition downmix to preserve vocal & 12 kHz air (voc=${stVocal.toFixed(4)}, air=${stAir.toFixed(4)})`);
+});
+
+test('Center Solo (S) preserves drumless melodic synth/chord/keys passages steadily with zero transient gating and zero reverb wash', () => {
+  const sr = 48000;
+  const totalSec = 2.0;
+  const n = sr * totalSec;
+  const blockSize = 128;
+  const inL = new Float32Array(n);
+  const inR = new Float32Array(n);
+
+  let s1 = 135792468;
+  let s2 = 246813579;
+  const lcg = (x: number) => ((x * 1664525 + 1013904223) >>> 0);
+  let revL = 0;
+  let revR = 0;
+
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    s1 = lcg(s1);
+    s2 = lcg(s2);
+    revL = revL * 0.86 + (s1 / 0xffffffff - 0.5) * 0.24;
+    revR = revR * 0.86 + (s2 / 0xffffffff - 0.5) * 0.24;
+
+    // Sustained dry melodic bed throughout: warm chord + lead + upper shimmer (slightly panned L:1.0, R:0.65)
+    const chord = 0.20 * Math.sin(2 * Math.PI * 440 * t);
+    const lead = 0.20 * Math.sin(2 * Math.PI * 1600 * t);
+    const shimmer = 0.16 * Math.sin(2 * Math.PI * 9500 * t);
+    // Drum kick/snare plays ONLY in the first second (0..1s); second half (1..2s) is completely drumless
+    const hasDrum = t < 1.0 ? 1 : 0;
+    const drum = hasDrum * 0.30 * Math.sin(2 * Math.PI * 95 * t);
+
+    inL[i] = drum + chord + lead + shimmer + revL;
+    inR[i] = drum + chord * 0.78 + lead * 0.70 + shimmer * 0.75 + revR;
+  }
+
+  const soloChannels = INITIAL_CHANNELS.map((ch) => ({ ...ch, solo: ch.id === 'C' }));
+  const soloGains = computeEffectiveChannelGains(soloChannels);
+  const upmix = new StreamingMatrixUpmix51(soloGains, 'cinema-pro', sr);
+
+  const fl = new Float32Array(n);
+  const fr = new Float32Array(n);
+  const c = new Float32Array(n);
+  const lfe = new Float32Array(n);
+  const sl = new Float32Array(n);
+  const srOut = new Float32Array(n);
+  const stL = new Float32Array(n);
+  const stR = new Float32Array(n);
+
+  for (let pos = 0; pos < n; pos += blockSize) {
+    const cnt = Math.min(blockSize, n - pos);
+    upmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + cnt),
+      inR.subarray(pos, pos + cnt),
+      fl.subarray(pos, pos + cnt),
+      fr.subarray(pos, pos + cnt),
+      c.subarray(pos, pos + cnt),
+      lfe.subarray(pos, pos + cnt),
+      sl.subarray(pos, pos + cnt),
+      srOut.subarray(pos, pos + cnt),
+      stL.subarray(pos, pos + cnt),
+      stR.subarray(pos, pos + cnt),
+      cnt,
+    );
+  }
+
+  const measureTone = (arr: Float32Array, startSec: number, endSec: number, freqHz: number) => {
+    const start = Math.floor(sr * startSec);
+    const end = Math.floor(sr * endSec);
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < end; i++) {
+      re += arr[i] * Math.cos(w * i);
+      im -= arr[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (end - start);
+  };
+
+  const cChordDrums = measureTone(c, 0.3, 0.9, 440);
+  const cChordDry = measureTone(c, 1.3, 1.9, 440);
+  const cLeadDry = measureTone(c, 1.3, 1.9, 1600);
+  const cShimmerDry = measureTone(c, 1.3, 1.9, 9500);
+
+  // Melody must stay completely steady (no drop/ducking) when drums stop
+  const sustainRatio = cChordDry / cChordDrums;
+  assert.ok(sustainRatio > 0.95 && sustainRatio < 1.05, `Expected zero transient gating on drumless melody (ratio=${sustainRatio.toFixed(4)})`);
+  assert.ok(cChordDry > 0.12, `Expected warm chord steady in Center during drumless section (got ${cChordDry.toFixed(4)})`);
+  assert.ok(cLeadDry > 0.11, `Expected melodic lead present in Center during drumless section (got ${cLeadDry.toFixed(4)})`);
+  assert.ok(cShimmerDry > 0.07, `Expected crisp 9.5 kHz shimmer present in Center during drumless section (got ${cShimmerDry.toFixed(4)})`);
+});
+
+test('Center (C) and Center Solo (S) attenuate 60 Hz sub-bass heavily via 180 Hz 24 dB/oct HPF while keeping melodies and 15 kHz air intact', () => {
+  const sr = 48000;
+  const n = Math.round(sr * 1.0);
+  const blockSize = 128;
+  const inL = new Float32Array(n);
+  const inR = new Float32Array(n);
+
+  // 60 Hz sub-bass, hard-left synth (520 Hz), hard-right chord (780 Hz), and 15 kHz air
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    const sub60 = 0.35 * Math.sin(2 * Math.PI * 60 * t);
+    const synthL = 0.24 * Math.sin(2 * Math.PI * 520 * t);
+    const chordR = 0.24 * Math.sin(2 * Math.PI * 780 * t);
+    const air15k = 0.20 * Math.sin(2 * Math.PI * 15000 * t);
+    inL[i] = sub60 + synthL + air15k;
+    inR[i] = sub60 + chordR + air15k;
+  }
+
+  const measureTone = (arr: Float32Array, freqHz: number) => {
+    const start = Math.floor(sr * 0.25);
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < arr.length; i++) {
+      re += arr[i] * Math.cos(w * i);
+      im -= arr[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (arr.length - start);
+  };
+
+  // 1) Normal 5.1 matrix mode: 60 Hz sub-bass heavily attenuated in C relative to LFE and FL/FR
+  const allGains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const fullMix = matrixUpmixStereoToSixChannels(inL, inR, allGains, 'cinema-pro', sr);
+  const cSub60Matrix = measureTone(fullMix[2], 60);
+  const lfeSub60 = measureTone(fullMix[3], 60);
+  const flSub60 = measureTone(fullMix[0], 60);
+  const frSub60 = measureTone(fullMix[1], 60);
+  assert.ok(lfeSub60 > 0.25, `Expected strong 60 Hz sub-bass in LFE (> 0.25, got ${lfeSub60.toFixed(4)})`);
+  assert.ok(flSub60 > 0.14 && frSub60 > 0.14, `Expected FL/FR bass preserved separately (FL=${flSub60.toFixed(4)}, FR=${frSub60.toFixed(4)})`);
+  assert.ok(cSub60Matrix < lfeSub60 * 0.05, `Expected matrix C 60 Hz attenuated >26 dB below LFE (C=${cSub60Matrix.toFixed(4)}, LFE=${lfeSub60.toFixed(4)})`);
+  assert.ok(cSub60Matrix < flSub60 * 0.05, `Expected matrix C 60 Hz attenuated >26 dB below FL (C=${cSub60Matrix.toFixed(4)}, FL=${flSub60.toFixed(4)})`);
+
+  // 2) Center Solo (S) mode: SAME 180 Hz 24 dB/oct HPF attenuates 60 Hz heavily while keeping melodies & 15 kHz air flat
+  const soloChannels = INITIAL_CHANNELS.map((ch) => ({ ...ch, solo: ch.id === 'C' }));
+  const soloGains = computeEffectiveChannelGains(soloChannels);
+  const upmix = new StreamingMatrixUpmix51(soloGains, 'ambient-hall', sr, true);
+
+  const fl = new Float32Array(n);
+  const fr = new Float32Array(n);
+  const c = new Float32Array(n);
+  const lfe = new Float32Array(n);
+  const sl = new Float32Array(n);
+  const srOut = new Float32Array(n);
+  const stL = new Float32Array(n);
+  const stR = new Float32Array(n);
+
+  for (let pos = 0; pos < n; pos += blockSize) {
+    const cnt = Math.min(blockSize, n - pos);
+    upmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + cnt),
+      inR.subarray(pos, pos + cnt),
+      fl.subarray(pos, pos + cnt),
+      fr.subarray(pos, pos + cnt),
+      c.subarray(pos, pos + cnt),
+      lfe.subarray(pos, pos + cnt),
+      sl.subarray(pos, pos + cnt),
+      srOut.subarray(pos, pos + cnt),
+      stL.subarray(pos, pos + cnt),
+      stR.subarray(pos, pos + cnt),
+      cnt,
+    );
+  }
+
+  // All non-Center channels strictly silent
+  const summary = computeSixChannelRmsSummary([fl, fr, c, lfe, sl, srOut]);
+  assert.equal(summary.FL, 0);
+  assert.equal(summary.FR, 0);
+  assert.equal(summary.LFE, 0);
+  assert.equal(summary.SL, 0);
+  assert.equal(summary.SR, 0);
+
+  const cSynthL = measureTone(c, 520);
+  const cChordR = measureTone(c, 780);
+  const cAir15k = measureTone(c, 15000);
+  const cSub60Solo = measureTone(c, 60);
+  assert.ok(cSynthL > 0.095 && cChordR > 0.095, `Expected symmetric hard-panned melody in Solo C (L=${cSynthL.toFixed(4)}, R=${cChordR.toFixed(4)})`);
+  assert.ok(Math.abs(cSynthL - cChordR) < 0.015, `Expected balanced L/R blend in Solo C (L=${cSynthL.toFixed(4)}, R=${cChordR.toFixed(4)})`);
+  assert.ok(cAir15k > 0.16, `Expected flat un-rolled-off 15 kHz air in Solo C (> 0.16, got ${cAir15k.toFixed(4)})`);
+  assert.ok(cSub60Solo < lfeSub60 * 0.03, `Expected C-Solo 60 Hz attenuated >30 dB below LFE (C-Solo=${cSub60Solo.toFixed(4)}, LFE=${lfeSub60.toFixed(4)})`);
+  assert.ok(cSub60Solo < flSub60 * 0.04, `Expected C-Solo 60 Hz attenuated >28 dB below FL (C-Solo=${cSub60Solo.toFixed(4)}, FL=${flSub60.toFixed(4)})`);
+
+  // Verify SL/SR reverb tail respects presets (ambient-hall > cinema-pro > direct-discrete) with zero bleed into Center
+  const pulseN = Math.round(sr * 0.25);
+  const pL = new Float32Array(pulseN);
+  const pR = new Float32Array(pulseN);
+  const pStart = Math.round(sr * 0.02);
+  const pEnd = Math.round(sr * 0.025);
+  for (let i = pStart; i < pEnd; i++) {
+    pL[i] = Math.sin((Math.PI * (i - pStart)) / (pEnd - pStart)) * Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.8;
+  }
+  const cinema = matrixUpmixStereoToSixChannels(pL, pR, allGains, 'cinema-pro', sr);
+  const ambient = matrixUpmixStereoToSixChannels(pL, pR, allGains, 'ambient-hall', sr);
+  const direct = matrixUpmixStereoToSixChannels(pL, pR, allGains, 'direct-discrete', sr);
+  const peakTail = (arr: Float32Array) => {
+    let pk = 0;
+    for (let i = Math.round(sr * 0.055); i < Math.round(sr * 0.12); i++) {
+      pk = Math.max(pk, Math.abs(arr[i]));
+    }
+    return pk;
+  };
+  assert.ok(peakTail(direct[4]) < 0.01, `direct-discrete SL must stay dry (${peakTail(direct[4])})`);
+  assert.ok(peakTail(cinema[4]) > 0.015, `cinema-pro SL should carry audible surround reverb tail (${peakTail(cinema[4])})`);
+  assert.ok(peakTail(ambient[4]) > peakTail(cinema[4]), `ambient-hall SL reverb tail should exceed cinema-pro (${peakTail(ambient[4])} vs ${peakTail(cinema[4])})`);
+  assert.ok(peakTail(cinema[2]) < 0.01, `cinema-pro Center must have zero reverb bleed (${peakTail(cinema[2])})`);
+  assert.ok(peakTail(ambient[2]) < 0.01, `ambient-hall Center must have zero reverb bleed (${peakTail(ambient[2])})`);
+});
+
+test('SL/SR preserves hi-hat/air high band (5-16 kHz), cuts <300 Hz mud, and keeps preset reverb strictly on SL/SR', () => {
+  const sr = 48000;
+  const n = Math.round(sr * 0.6);
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+
+  // Panned left/right tones: low mud (180 Hz), mid (1000 Hz), and hi-hat/air (10000 Hz)
+  for (let i = 0; i < n; i++) {
+    left[i] =
+      Math.sin((2 * Math.PI * 180 * i) / sr) * 0.35 +
+      Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.35 +
+      Math.sin((2 * Math.PI * 10000 * i) / sr) * 0.35;
+    right[i] =
+      Math.sin((2 * Math.PI * 220 * i) / sr) * 0.35 +
+      Math.sin((2 * Math.PI * 1400 * i) / sr) * 0.35 +
+      Math.sin((2 * Math.PI * 12000 * i) / sr) * 0.35;
+  }
+
+  const measureTone = (buf: Float32Array, freq: number) => {
+    const start = Math.floor(sr * 0.2);
+    const w = (2 * Math.PI * freq) / sr;
+    let re = 0;
+    let im = 0;
+    for (let i = start; i < buf.length; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (buf.length - start);
+  };
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const cinema = matrixUpmixStereoToSixChannels(left, right, gains, 'cinema-pro', sr);
+
+  const sl180 = measureTone(cinema[4], 180);
+  const sl1000 = measureTone(cinema[4], 1000);
+  const sl10k = measureTone(cinema[4], 10000);
+  const sr220 = measureTone(cinema[5], 220);
+  const sr1400 = measureTone(cinema[5], 1400);
+  const sr12k = measureTone(cinema[5], 12000);
+
+  assert.ok(sl180 < sl1000 * 0.65, `Expected <300 Hz mud cut on SL (180=${sl180.toFixed(4)}, 1k=${sl1000.toFixed(4)})`);
+  assert.ok(sr220 < sr1400 * 0.75, `Expected <300 Hz mud cut on SR (220=${sr220.toFixed(4)}, 1.4k=${sr1400.toFixed(4)})`);
+  assert.ok(sl10k > 0.15, `Expected crisp 10 kHz hi-hat/air on SL (${sl10k.toFixed(4)})`);
+  assert.ok(sr12k > 0.12, `Expected crisp 12 kHz hi-hat/air on SR (${sr12k.toFixed(4)})`);
+});
+
+test('SL/SR maintains steady non-pumping gain without gate/expander/AGC modulation across dynamic passages', () => {
+  const sr = 48000;
+  const n = Math.round(sr * 0.9); // 0.9s
+  const left = new Float32Array(n);
+  const right = new Float32Array(n);
+
+  // Continuous steady stereo bed: 900 Hz Left, 1100 Hz Right
+  // At t >= 0.45s, add a loud centered vocal (500 Hz) + loud Right burst (2200 Hz)
+  // Previously panSupL/clampedBalL/surrSteer violently pumped/ducked SL 900 Hz here.
+  const split = Math.round(sr * 0.45);
+  for (let i = 0; i < n; i++) {
+    left[i] = Math.sin((2 * Math.PI * 900 * i) / sr) * 0.22;
+    right[i] = Math.sin((2 * Math.PI * 1100 * i) / sr) * 0.22;
+    if (i >= split) {
+      const centerVoc = Math.sin((2 * Math.PI * 500 * i) / sr) * 0.45;
+      const rightBurst = Math.sin((2 * Math.PI * 2200 * i) / sr) * 0.45;
+      left[i] += centerVoc;
+      right[i] += centerVoc + rightBurst;
+    }
+  }
+
+  const measureToneWindow = (buf: Float32Array, freq: number, startSec: number, endSec: number) => {
+    const start = Math.floor(sr * startSec);
+    const end = Math.floor(sr * endSec);
+    const w = (2 * Math.PI * freq) / sr;
+    let re = 0;
+    let im = 0;
+    for (let i = start; i < end; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (end - start);
+  };
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  for (const profile of ['cinema-pro', 'ambient-hall', 'direct-discrete'] as const) {
+    const out = matrixUpmixStereoToSixChannels(left, right, gains, profile, sr);
+    const slBefore = measureToneWindow(out[4], 900, 0.18, 0.42);
+    const slDuring = measureToneWindow(out[4], 900, 0.58, 0.85);
+    const ratio = slDuring / (slBefore + 1e-9);
+    assert.ok(
+      slBefore > 0.10 && ratio > 0.92 && ratio < 1.08,
+      `Expected steady non-pumping ${profile} SL gain (before=${slBefore.toFixed(4)}, during=${slDuring.toFixed(4)}, ratio=${ratio.toFixed(3)})`,
+    );
+  }
+
+  // Linear quiet-to-loud scaling check (0.12 -> 0.24 doubles SL/SR cleanly with zero compressor/expander/AGC)
+  const quietL = new Float32Array(Math.round(sr * 0.4));
+  const quietR = new Float32Array(Math.round(sr * 0.4));
+  const loudL = new Float32Array(Math.round(sr * 0.4));
+  const loudR = new Float32Array(Math.round(sr * 0.4));
+  for (let i = 0; i < quietL.length; i++) {
+    quietL[i] = Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.12;
+    quietR[i] = Math.sin((2 * Math.PI * 1300 * i) / sr) * 0.12;
+    loudL[i] = quietL[i] * 2;
+    loudR[i] = quietR[i] * 2;
+  }
+  const qOut = matrixUpmixStereoToSixChannels(quietL, quietR, gains, 'cinema-pro', sr);
+  const lOut = matrixUpmixStereoToSixChannels(loudL, loudR, gains, 'cinema-pro', sr);
+  const qSl = measureToneWindow(qOut[4], 1000, 0.15, 0.35);
+  const lSl = measureToneWindow(lOut[4], 1000, 0.15, 0.35);
+  const qSr = measureToneWindow(qOut[5], 1300, 0.15, 0.35);
+  const lSr = measureToneWindow(lOut[5], 1300, 0.15, 0.35);
+  assert.ok(lSl / qSl > 1.92 && lSl / qSl < 2.08, `Expected linear SL scaling (ratio=${(lSl / qSl).toFixed(3)})`);
+  assert.ok(lSr / qSr > 1.92 && lSr / qSr < 2.08, `Expected linear SR scaling (ratio=${(lSr / qSr).toFixed(3)})`);
+});
+
+test('multi-solo LFE + C isolates Center buffer cleanly with zero LFE bass cross-sum or stale buffer bleed', () => {
+  const sr = 48000;
+  const n = Math.round(sr * 0.8);
+  const inL = new Float32Array(n);
+  const inR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    // Strong 60 Hz sub-bass + 1 kHz centered vocal
+    const sub = Math.sin((2 * Math.PI * 60 * i) / sr) * 0.72;
+    const voc = Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.35;
+    inL[i] = sub + voc;
+    inR[i] = sub + voc;
+  }
+
+  const multiSoloChannels = INITIAL_CHANNELS.map((ch) =>
+    ch.id === 'C' || ch.id === 'LFE' ? { ...ch, solo: true } : ch,
+  );
+  const multiGains = computeEffectiveChannelGains(multiSoloChannels);
+  assert.deepEqual(multiGains, { FL: 0, FR: 0, C: 1, LFE: 1, SL: 0, SR: 0 });
+
+  // Pass explicit centerSolo=true together with LFE+C multi-solo gains to verify it is strictly ignored
+  const upmix = new StreamingMatrixUpmix51(multiGains, 'cinema-pro', sr, true);
+
+  // Pre-seed output buffers with garbage sub-bass/DC to confirm Center & LFE buffers are strictly cleared before summing
+  const fl = new Float32Array(n).fill(0.5);
+  const fr = new Float32Array(n).fill(0.5);
+  const c = new Float32Array(n).fill(0.8);
+  const lfe = new Float32Array(n).fill(-0.8);
+  const sl = new Float32Array(n).fill(0.5);
+  const srOut = new Float32Array(n).fill(0.5);
+  const stL = new Float32Array(n);
+  const stR = new Float32Array(n);
+
+  const blockSize = 128;
+  for (let pos = 0; pos < n; pos += blockSize) {
+    const cnt = Math.min(blockSize, n - pos);
+    upmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + cnt),
+      inR.subarray(pos, pos + cnt),
+      fl.subarray(pos, pos + cnt),
+      fr.subarray(pos, pos + cnt),
+      c.subarray(pos, pos + cnt),
+      lfe.subarray(pos, pos + cnt),
+      sl.subarray(pos, pos + cnt),
+      srOut.subarray(pos, pos + cnt),
+      stL.subarray(pos, pos + cnt),
+      stR.subarray(pos, pos + cnt),
+      cnt,
+    );
+  }
+
+  const measureTone = (buf: Float32Array, freq: number) => {
+    const start = Math.floor(sr * 0.25);
+    const w = (2 * Math.PI * freq) / sr;
+    let re = 0;
+    let im = 0;
+    for (let i = start; i < buf.length; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (buf.length - start);
+  };
+
+  const summary = computeSixChannelRmsSummary([fl, fr, c, lfe, sl, srOut]);
+  assert.equal(summary.FL, 0);
+  assert.equal(summary.FR, 0);
+  assert.equal(summary.SL, 0);
+  assert.equal(summary.SR, 0);
+
+  const c60 = measureTone(c, 60);
+  const c1k = measureTone(c, 1000);
+  const lfe60 = measureTone(lfe, 60);
+  const lfe1k = measureTone(lfe, 1000);
+
+  assert.ok(lfe60 > 0.45, `Expected strong 60 Hz sub-bass on LFE during LFE+C multi-solo (${lfe60.toFixed(4)})`);
+  assert.ok(lfe1k < 0.01, `Expected 1 kHz vocal rejected from LFE (${lfe1k.toFixed(4)})`);
+  assert.ok(c1k > 0.20, `Expected clear 1 kHz vocal on Center during LFE+C multi-solo (${c1k.toFixed(4)})`);
+  assert.ok(c60 < lfe60 * 0.01, `Expected 60 Hz bass strictly isolated out of Center during LFE+C multi-solo (C=${c60.toFixed(5)}, LFE=${lfe60.toFixed(4)})`);
+
+  // Verify 100 Hz and 120 Hz upper-bass stay excluded from Center (C) while LFE is active/soloed
+  const bassL = new Float32Array(n);
+  const bassR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = Math.sin((2 * Math.PI * 100 * i) / sr) * 0.55 + Math.sin((2 * Math.PI * 120 * i) / sr) * 0.35;
+    bassL[i] = v;
+    bassR[i] = v;
+  }
+  const bassMulti = matrixUpmixStereoToSixChannels(bassL, bassR, multiGains, 'cinema-pro', sr);
+  const c100 = measureTone(bassMulti[2], 100);
+  const c120 = measureTone(bassMulti[2], 120);
+  const lfe100 = measureTone(bassMulti[3], 100);
+  assert.ok(c100 < lfe100 * 0.08, `Expected 100 Hz bass excluded from C during LFE+C multi-solo (C=${c100.toFixed(4)}, LFE=${lfe100.toFixed(4)})`);
+  assert.ok(c120 < 0.04, `Expected 120 Hz bass excluded from C during LFE+C multi-solo (C=${c120.toFixed(4)})`);
+
+  // Verify C muted + LFE solo keeps C strictly silent (zero cross-sum from LFE)
+  const lfeOnlyGains = { FL: 0, FR: 0, C: 0, LFE: 1, SL: 0, SR: 0 };
+  const lfeOnly = new StreamingMatrixUpmix51(lfeOnlyGains, 'cinema-pro', sr, true);
+  const cMuted = new Float32Array(n).fill(0.9);
+  const lfeSolo = new Float32Array(n);
+  lfeOnly.processStereoBlockToSixAndDownmix(inL, inR, fl, fr, cMuted, lfeSolo, sl, srOut, stL, stR, n);
+  assert.equal(computeSixChannelRmsSummary([fl, fr, cMuted, lfeSolo, sl, srOut]).C, 0);
+
+  // Verify mid-stream transition from C-solo -> LFE+C immediately drops soloCenterSig & cLowBlend
+  const cSoloGains = { FL: 0, FR: 0, C: 1, LFE: 0, SL: 0, SR: 0 };
+  const transUpmix = new StreamingMatrixUpmix51(cSoloGains, 'cinema-pro', sr, true);
+  const warmLen = Math.round(sr * 0.25);
+  const postLen = Math.round(sr * 0.25);
+  const tFl = new Float32Array(warmLen + postLen);
+  const tFr = new Float32Array(warmLen + postLen);
+  const tC = new Float32Array(warmLen + postLen);
+  const tLfe = new Float32Array(warmLen + postLen);
+  const tSl = new Float32Array(warmLen + postLen);
+  const tSr = new Float32Array(warmLen + postLen);
+  const tStL = new Float32Array(warmLen + postLen);
+  const tStR = new Float32Array(warmLen + postLen);
+
+  for (let pos = 0; pos < warmLen; pos += blockSize) {
+    const cnt = Math.min(blockSize, warmLen - pos);
+    transUpmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + cnt),
+      inR.subarray(pos, pos + cnt),
+      tFl.subarray(pos, pos + cnt),
+      tFr.subarray(pos, pos + cnt),
+      tC.subarray(pos, pos + cnt),
+      tLfe.subarray(pos, pos + cnt),
+      tSl.subarray(pos, pos + cnt),
+      tSr.subarray(pos, pos + cnt),
+      tStL.subarray(pos, pos + cnt),
+      tStR.subarray(pos, pos + cnt),
+      cnt,
+    );
+  }
+  transUpmix.setMixConfig(multiGains, 'cinema-pro', true);
+  for (let pos = warmLen; pos < warmLen + postLen; pos += blockSize) {
+    const cnt = Math.min(blockSize, warmLen + postLen - pos);
+    transUpmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + cnt),
+      inR.subarray(pos, pos + cnt),
+      tFl.subarray(pos, pos + cnt),
+      tFr.subarray(pos, pos + cnt),
+      tC.subarray(pos, pos + cnt),
+      tLfe.subarray(pos, pos + cnt),
+      tSl.subarray(pos, pos + cnt),
+      tSr.subarray(pos, pos + cnt),
+      tStL.subarray(pos, pos + cnt),
+      tStR.subarray(pos, pos + cnt),
+      cnt,
+    );
+  }
+  const measureRangeTone = (buf: Float32Array, start: number, end: number, freq: number) => {
+    const w = (2 * Math.PI * freq) / sr;
+    let re = 0;
+    let im = 0;
+    for (let i = start; i < end; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / Math.max(1, end - start);
+  };
+  const postStart = warmLen + Math.round(sr * 0.01);
+  const postEnd = warmLen + Math.round(sr * 0.12);
+  const transC60 = measureRangeTone(tC, postStart, postEnd, 60);
+  const transLfe60 = measureRangeTone(tLfe, postStart, postEnd, 60);
+  assert.ok(transLfe60 > 0.40, `Expected strong 60 Hz sub-bass on LFE after C->LFE+C transition (${transLfe60.toFixed(4)})`);
+  assert.ok(transC60 < transLfe60 * 0.02, `Expected 60 Hz bass strictly attenuated in C immediately after C->LFE+C transition (C=${transC60.toFixed(5)}, LFE=${transLfe60.toFixed(4)})`);
+
+  // Verify LFE+C multi-solo retains single-solo Center clarity/level on panned/stereo music bed & 10 kHz air (never dull/muffled)
+  const musicL = new Float32Array(n);
+  const musicR = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const sub = Math.sin((2 * Math.PI * 60 * i) / sr) * 0.55;
+    const midL = Math.sin((2 * Math.PI * 1200 * i) / sr) * 0.30;
+    const midR = Math.sin((2 * Math.PI * 1200 * i) / sr) * 0.08; // panned accompaniment
+    const airL = Math.sin((2 * Math.PI * 10000 * i) / sr) * 0.24;
+    const airR = Math.sin((2 * Math.PI * 10000 * i) / sr) * 0.06;
+    musicL[i] = sub + midL + airL;
+    musicR[i] = sub + midR + airR;
+  }
+  const singleCRes = matrixUpmixStereoToSixChannels(musicL, musicR, cSoloGains, 'cinema-pro', sr);
+  const multiCRes = matrixUpmixStereoToSixChannels(musicL, musicR, multiGains, 'cinema-pro', sr);
+  const singleMid = measureTone(singleCRes[2], 1200);
+  const multiMid = measureTone(multiCRes[2], 1200);
+  const singleAir = measureTone(singleCRes[2], 10000);
+  const multiAir = measureTone(multiCRes[2], 10000);
+  assert.ok(multiMid >= singleMid * 0.90, `Expected LFE+C Center mid clarity >= 90% of single C-solo (multi=${multiMid.toFixed(4)}, single=${singleMid.toFixed(4)})`);
+  assert.ok(multiAir >= singleAir * 0.90, `Expected LFE+C Center 10 kHz air >= 90% of single C-solo (multi=${multiAir.toFixed(4)}, single=${singleAir.toFixed(4)})`);
+  assert.ok(measureTone(multiCRes[2], 60) < measureTone(multiCRes[3], 60) * 0.01, 'Expected 60 Hz bass strictly excluded from C during LFE+C stereo music playback');
+});

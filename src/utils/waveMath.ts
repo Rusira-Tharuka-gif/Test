@@ -117,7 +117,7 @@ export function extractLogFrequencyBands(
 
   const nyquist = Math.max(8000, sampleRate * 0.5);
   const minFreq = 30;
-  const maxFreq = Math.min(nyquist * 0.9, 12000);
+  const maxFreq = Math.min(nyquist * 0.9, 16000);
   const hzPerBin = sampleRate / Math.max(64, fftSize);
   const ratio = maxFreq / minFreq;
 

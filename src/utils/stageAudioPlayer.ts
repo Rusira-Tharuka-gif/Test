@@ -43,6 +43,29 @@ interface BusNodes {
   SR: GainNode;
 }
 
+interface BiquadMatrixRefs {
+  centerMatrixGain: GainNode;
+  centerSoloDirectGain: GainNode;
+  centerLowSum: GainNode;
+  centerAirSum: GainNode;
+  vocalCancelGain: GainNode;
+  lowCenterTrim: GainNode;
+  airCenterTrim: GainNode;
+  surrMidCancel: GainNode;
+  slMix: GainNode;
+  srMix: GainNode;
+  slLp: BiquadFilterNode;
+  srLp: BiquadFilterNode;
+  slDelay: DelayNode;
+  srDelay: DelayNode;
+  ambienceInputGain: GainNode;
+  ambienceInputGainR: GainNode;
+  slAmbienceGain: GainNode;
+  srAmbienceGain: GainNode;
+  ambFbL: GainNode;
+  ambFbR: GainNode;
+}
+
 export class StageAudioPlayer {
   private ctx: AudioContext | null = null;
   private audioEl: HTMLAudioElement | null = null;
@@ -56,6 +79,7 @@ export class StageAudioPlayer {
   private hasLoadedTrack = false;
 
   private busGains: BusNodes | null = null;
+  private biquadRefs: BiquadMatrixRefs | null = null;
   private leftAnalyser: AnalyserNode | null = null;
   private rightAnalyser: AnalyserNode | null = null;
   private lowAnalyser: AnalyserNode | null = null;
@@ -343,24 +367,137 @@ export class StageAudioPlayer {
     return this.trackDurationSec;
   }
 
+  private isCenterSoloActive(): boolean {
+    const gains = computeEffectiveChannelGains(this.channels);
+    if (gains.C <= 0.001) return false;
+    return (
+      gains.FL <= 0.001 &&
+      gains.FR <= 0.001 &&
+      gains.LFE <= 0.001 &&
+      gains.SL <= 0.001 &&
+      gains.SR <= 0.001
+    );
+  }
+
   private applyBusGains(ctx: AudioContext, busGains: BusNodes) {
     const gains = computeEffectiveChannelGains(this.channels);
+    const soloCenter = this.isCenterSoloActive();
+    const lfePlusCenterSolo =
+      gains.C > 0.001 &&
+      gains.LFE > 0.001 &&
+      gains.FL <= 0.001 &&
+      gains.FR <= 0.001 &&
+      gains.SL <= 0.001 &&
+      gains.SR <= 0.001;
     const centerScale =
-      this.upmixProfile === 'direct-discrete' ? 0.55 : this.upmixProfile === 'ambient-hall' ? 0.42 : 0.48;
+      soloCenter || lfePlusCenterSolo
+        ? 1.0
+        : this.upmixProfile === 'direct-discrete'
+          ? 0.84
+          : this.upmixProfile === 'ambient-hall'
+            ? 0.72
+            : 0.78;
     const frontScale =
-      this.upmixProfile === 'direct-discrete' ? 0.92 : this.upmixProfile === 'ambient-hall' ? 0.78 : 0.85;
+      this.upmixProfile === 'direct-discrete' ? 0.92 : this.upmixProfile === 'ambient-hall' ? 0.80 : 0.86;
     const surroundScale =
-      this.upmixProfile === 'direct-discrete' ? 0.68 : this.upmixProfile === 'ambient-hall' ? 0.96 : 0.85;
+      this.upmixProfile === 'direct-discrete' ? 0.72 : this.upmixProfile === 'ambient-hall' ? 1.0 : 0.86;
     const lfeScale =
-      this.upmixProfile === 'cinema-pro' ? 0.85 : this.upmixProfile === 'ambient-hall' ? 0.65 : 0.55;
+      this.upmixProfile === 'cinema-pro' ? 0.85 : this.upmixProfile === 'ambient-hall' ? 0.70 : 0.62;
 
     const now = ctx.currentTime;
-    busGains.FL.gain.setTargetAtTime(gains.FL * frontScale, now, 0.02);
-    busGains.FR.gain.setTargetAtTime(gains.FR * frontScale, now, 0.02);
-    busGains.C.gain.setTargetAtTime(gains.C * centerScale, now, 0.02);
-    busGains.LFE.gain.setTargetAtTime(gains.LFE * lfeScale, now, 0.02);
-    busGains.SL.gain.setTargetAtTime(gains.SL * surroundScale, now, 0.02);
-    busGains.SR.gain.setTargetAtTime(gains.SR * surroundScale, now, 0.02);
+    busGains.FL.gain.setTargetAtTime(soloCenter ? 0 : gains.FL * frontScale, now, 0.015);
+    busGains.FR.gain.setTargetAtTime(soloCenter ? 0 : gains.FR * frontScale, now, 0.015);
+    busGains.C.gain.setTargetAtTime(gains.C * centerScale, now, 0.015);
+    busGains.LFE.gain.setTargetAtTime(soloCenter ? 0 : gains.LFE * lfeScale, now, 0.015);
+    busGains.SL.gain.setTargetAtTime(soloCenter ? 0 : gains.SL * surroundScale, now, 0.015);
+    busGains.SR.gain.setTargetAtTime(soloCenter ? 0 : gains.SR * surroundScale, now, 0.015);
+  }
+
+  private applyBiquadProfileParams(ctx: AudioContext, refs: BiquadMatrixRefs) {
+    const now = ctx.currentTime;
+    const soloCenter = this.isCenterSoloActive();
+    const gains = computeEffectiveChannelGains(this.channels);
+    const lfeActive =
+      gains.LFE > 0.001 &&
+      gains.FL <= 0.001 &&
+      gains.FR <= 0.001 &&
+      gains.SL <= 0.001 &&
+      gains.SR <= 0.001;
+    const lfePlusCenterSolo = gains.C > 0.001 && lfeActive;
+    const useDryCenterSoloBus = soloCenter || lfePlusCenterSolo;
+
+    // Dedicated dry/full-band Center sum routed INTO the shared 180 Hz LR4 HPF (centerHpf180)
+    // during both single Center Solo and LFE+C multi-solo so C never turns dull or attenuated.
+    refs.centerSoloDirectGain.gain.setTargetAtTime(useDryCenterSoloBus ? 1.0 : 0, now, useDryCenterSoloBus ? 0.012 : 0.004);
+    refs.centerMatrixGain.gain.setTargetAtTime(useDryCenterSoloBus ? 0 : 1.0, now, useDryCenterSoloBus ? 0.012 : 0.004);
+
+    if (this.upmixProfile === 'direct-discrete') {
+      // Leak guard: exclude <175 Hz centerLowSum from Center (C) whenever LFE is active/soloed
+      refs.centerLowSum.gain.setTargetAtTime(lfeActive ? 0 : 0.48, now, 0.012);
+      refs.centerAirSum.gain.setTargetAtTime(0.50, now, 0.02);
+      refs.vocalCancelGain.gain.setTargetAtTime(-0.78, now, 0.02);
+      refs.lowCenterTrim.gain.setTargetAtTime(-0.34, now, 0.02);
+      refs.airCenterTrim.gain.setTargetAtTime(-0.30, now, 0.02);
+      refs.surrMidCancel.gain.setTargetAtTime(-0.94, now, 0.02);
+      refs.slMix.gain.setTargetAtTime(0.88, now, 0.02);
+      refs.srMix.gain.setTargetAtTime(0.88, now, 0.02);
+      refs.slLp.frequency.setTargetAtTime(16000, now, 0.02);
+      refs.srLp.frequency.setTargetAtTime(16000, now, 0.02);
+      refs.slDelay.delayTime.setTargetAtTime(0.009, now, 0.02);
+      refs.srDelay.delayTime.setTargetAtTime(0.012, now, 0.02);
+      refs.ambienceInputGain.gain.setTargetAtTime(0, now, 0.02);
+      refs.ambienceInputGainR.gain.setTargetAtTime(0, now, 0.02);
+      refs.slAmbienceGain.gain.setTargetAtTime(0, now, 0.02);
+      refs.srAmbienceGain.gain.setTargetAtTime(0, now, 0.02);
+      refs.ambFbL.gain.setTargetAtTime(0, now, 0.02);
+      refs.ambFbR.gain.setTargetAtTime(0, now, 0.02);
+    } else if (this.upmixProfile === 'ambient-hall') {
+      refs.centerLowSum.gain.setTargetAtTime(lfeActive ? 0 : 0.42, now, 0.012);
+      refs.centerAirSum.gain.setTargetAtTime(0.44, now, 0.02);
+      refs.vocalCancelGain.gain.setTargetAtTime(-0.64, now, 0.02);
+      refs.lowCenterTrim.gain.setTargetAtTime(-0.24, now, 0.02);
+      refs.airCenterTrim.gain.setTargetAtTime(-0.22, now, 0.02);
+      refs.surrMidCancel.gain.setTargetAtTime(-0.80, now, 0.02);
+      refs.slMix.gain.setTargetAtTime(0.94, now, 0.02);
+      refs.srMix.gain.setTargetAtTime(0.94, now, 0.02);
+      refs.slLp.frequency.setTargetAtTime(16000, now, 0.02);
+      refs.srLp.frequency.setTargetAtTime(16000, now, 0.02);
+      refs.slDelay.delayTime.setTargetAtTime(0.013, now, 0.02);
+      refs.srDelay.delayTime.setTargetAtTime(0.018, now, 0.02);
+      // Spacious hall reverb strictly on SL/SR (never feeds Center)
+      const ambLevel = soloCenter ? 0 : 1.0;
+      const ambTail = soloCenter ? 0 : 0.42;
+      const ambFb = soloCenter ? 0 : 0.34;
+      refs.ambienceInputGain.gain.setTargetAtTime(ambLevel, now, 0.02);
+      refs.ambienceInputGainR.gain.setTargetAtTime(ambLevel, now, 0.02);
+      refs.slAmbienceGain.gain.setTargetAtTime(ambTail, now, 0.02);
+      refs.srAmbienceGain.gain.setTargetAtTime(ambTail, now, 0.02);
+      refs.ambFbL.gain.setTargetAtTime(ambFb, now, 0.02);
+      refs.ambFbR.gain.setTargetAtTime(ambFb, now, 0.02);
+    } else {
+      // 'cinema-pro': audible clean surround reverb strictly on SL/SR (never feeds Center)
+      refs.centerLowSum.gain.setTargetAtTime(lfeActive ? 0 : 0.46, now, 0.012);
+      refs.centerAirSum.gain.setTargetAtTime(0.48, now, 0.02);
+      refs.vocalCancelGain.gain.setTargetAtTime(-0.72, now, 0.02);
+      refs.lowCenterTrim.gain.setTargetAtTime(-0.32, now, 0.02);
+      refs.airCenterTrim.gain.setTargetAtTime(-0.30, now, 0.02);
+      refs.surrMidCancel.gain.setTargetAtTime(-0.88, now, 0.02);
+      refs.slMix.gain.setTargetAtTime(0.86, now, 0.02);
+      refs.srMix.gain.setTargetAtTime(0.86, now, 0.02);
+      refs.slLp.frequency.setTargetAtTime(16000, now, 0.02);
+      refs.srLp.frequency.setTargetAtTime(16000, now, 0.02);
+      refs.slDelay.delayTime.setTargetAtTime(0.011, now, 0.02);
+      refs.srDelay.delayTime.setTargetAtTime(0.015, now, 0.02);
+      const ambLevel = soloCenter ? 0 : 1.0;
+      const ambTail = soloCenter ? 0 : 0.24;
+      const ambFb = soloCenter ? 0 : 0.20;
+      refs.ambienceInputGain.gain.setTargetAtTime(ambLevel, now, 0.02);
+      refs.ambienceInputGainR.gain.setTargetAtTime(ambLevel, now, 0.02);
+      refs.slAmbienceGain.gain.setTargetAtTime(ambTail, now, 0.02);
+      refs.srAmbienceGain.gain.setTargetAtTime(ambTail, now, 0.02);
+      refs.ambFbL.gain.setTargetAtTime(ambFb, now, 0.02);
+      refs.ambFbR.gain.setTargetAtTime(ambFb, now, 0.02);
+    }
   }
 
   updateMixConfig(
@@ -382,6 +519,8 @@ export class StageAudioPlayer {
     this.exportFormat = exportFormat;
     this.orbitPeriodSec = nextPeriod;
 
+    const soloCenter = this.isCenterSoloActive();
+
     if (this.workletNode) {
       this.workletNode.port.postMessage({
         type: 'config',
@@ -390,9 +529,15 @@ export class StageAudioPlayer {
         isDiscrete6Ch: this.trackChannels >= 6,
         mode: exportFormat === '8d-51-ac3' ? '5.1-8d' : '5.1',
         orbitPeriodSec: nextPeriod,
+        centerSolo: soloCenter,
       });
-    } else if (this.busGains && this.ctx) {
-      this.applyBusGains(this.ctx, this.busGains);
+    } else if (this.ctx) {
+      if (this.busGains) {
+        this.applyBusGains(this.ctx, this.busGains);
+      }
+      if (this.biquadRefs) {
+        this.applyBiquadProfileParams(this.ctx, this.biquadRefs);
+      }
     }
 
     // Seamlessly rebuild downstream spatial graph if toggling 5.1 <-> 8D mid-stream without interrupting audioEl
@@ -479,6 +624,7 @@ export class StageAudioPlayer {
     this.usingWorkletGraph = false;
     this.activeCleanupNodes = [];
     this.busGains = null;
+    this.biquadRefs = null;
     this.leftAnalyser = null;
     this.rightAnalyser = null;
     this.lowAnalyser = null;
@@ -671,20 +817,32 @@ export class StageAudioPlayer {
       outputLimiter = shaper;
     }
 
-    // Full-band logarithmic visualizer tap connected directly to live media stream
+    // Full-band logarithmic visualizer tap connected post-mix/post-solo so Solo C and all channel adjustments meter accurately
     const spectrumAnalyser = ctx.createAnalyser();
     spectrumAnalyser.fftSize = 2048;
     spectrumAnalyser.minDecibels = -84;
-    spectrumAnalyser.maxDecibels = -6;
+    spectrumAnalyser.maxDecibels = -8;
     spectrumAnalyser.smoothingTimeConstant = 0.48; // Snappy real-time transient, bass drop, and beat response
 
+    const spectrumTap = ctx.createGain();
+    spectrumTap.gain.value = useDiscreteSixOut ? 1.35 : 1.95;
+    try {
+      spectrumTap.channelCount = 2;
+      spectrumTap.channelCountMode = 'explicit';
+      spectrumTap.channelInterpretation = 'speakers';
+    } catch {
+      // Safe fallback
+    }
+
     sourceNode.connect(splitter);
-    sourceNode.connect(spectrumAnalyser);
+    masterSum.connect(spectrumTap);
+    spectrumTap.connect(spectrumAnalyser);
     const leftIdx = 0;
     const rightIdx = this.trackChannels > 1 ? 1 : 0;
 
     const cleanupNodes: AudioNode[] = [
       splitter,
+      spectrumTap,
       spectrumAnalyser,
       masterSum,
       outputLimiter,
@@ -812,12 +970,24 @@ export class StageAudioPlayer {
 
       itdL.connect(slAnalyser);
       itdR.connect(srAnalyser);
-      pinnaFilter.connect(centerAnalyser);
+
+      const orbitCHp1 = ctx.createBiquadFilter();
+      orbitCHp1.type = 'highpass';
+      orbitCHp1.frequency.value = 180;
+      orbitCHp1.Q.value = Math.SQRT1_2;
+      const orbitCHp2 = ctx.createBiquadFilter();
+      orbitCHp2.type = 'highpass';
+      orbitCHp2.frequency.value = 180;
+      orbitCHp2.Q.value = Math.SQRT1_2;
+      pinnaFilter.connect(orbitCHp1);
+      orbitCHp1.connect(orbitCHp2);
+      orbitCHp2.connect(centerAnalyser);
+      cleanupNodes.push(orbitCHp1, orbitCHp2);
 
       if (useDiscreteSixOut) {
         binauralSplit.connect(busGains.FL, 0);
         binauralSplit.connect(busGains.FR, 1);
-        pinnaFilter.connect(busGains.C);
+        orbitCHp2.connect(busGains.C);
         lowAnalyser.connect(busGains.LFE);
         binauralSplit.connect(busGains.SL, 0);
         binauralSplit.connect(busGains.SR, 1);
@@ -872,6 +1042,7 @@ export class StageAudioPlayer {
           isDiscrete6Ch: this.trackChannels >= 6,
           mode: this.exportFormat === '8d-51-ac3' ? '5.1-8d' : '5.1',
           orbitPeriodSec: this.orbitPeriodSec,
+          centerSolo: this.isCenterSoloActive(),
         },
       });
 
@@ -880,6 +1051,19 @@ export class StageAudioPlayer {
         outSixSplitter.channelCount = 6;
         outSixSplitter.channelCountMode = 'explicit';
         outSixSplitter.channelInterpretation = 'discrete';
+      } catch {
+        // Safe fallback on mobile browsers
+      }
+
+      // Leak guard: pin per-channel analysers to explicit mono discrete interpretation so C (slot 2)
+      // and LFE (slot 3) can never cross-sum via browser channel-count negotiation.
+      try {
+        centerAnalyser.channelCount = 1;
+        centerAnalyser.channelCountMode = 'explicit';
+        centerAnalyser.channelInterpretation = 'discrete';
+        lowAnalyser.channelCount = 1;
+        lowAnalyser.channelCountMode = 'explicit';
+        lowAnalyser.channelInterpretation = 'discrete';
       } catch {
         // Safe fallback on mobile browsers
       }
@@ -937,8 +1121,19 @@ export class StageAudioPlayer {
       splitter.connect(rightAnalyser, 1);
       rightAnalyser.connect(busGains.FR);
 
-      splitter.connect(centerAnalyser, 2);
+      const discreteCHp1 = ctx.createBiquadFilter();
+      discreteCHp1.type = 'highpass';
+      discreteCHp1.frequency.value = 180;
+      discreteCHp1.Q.value = Math.SQRT1_2;
+      const discreteCHp2 = ctx.createBiquadFilter();
+      discreteCHp2.type = 'highpass';
+      discreteCHp2.frequency.value = 180;
+      discreteCHp2.Q.value = Math.SQRT1_2;
+      splitter.connect(discreteCHp1, 2);
+      discreteCHp1.connect(discreteCHp2);
+      discreteCHp2.connect(centerAnalyser);
       centerAnalyser.connect(busGains.C);
+      cleanupNodes.push(discreteCHp1, discreteCHp2);
 
       splitter.connect(lfeFilter1, 3);
       lfeFilter1.connect(lowAnalyser);
@@ -972,13 +1167,13 @@ export class StageAudioPlayer {
 
       const lLow = createLR4Pair('lowpass', 175);
       const lAbove = createLR4Pair('highpass', 175);
-      const lVocal = createLR4Pair('lowpass', 5500);
-      const lAir = createLR4Pair('highpass', 5500);
+      const lVocal = createLR4Pair('lowpass', 6000);
+      const lAir = createLR4Pair('highpass', 6000);
 
       const rLow = createLR4Pair('lowpass', 175);
       const rAbove = createLR4Pair('highpass', 175);
-      const rVocal = createLR4Pair('lowpass', 5500);
-      const rAir = createLR4Pair('highpass', 5500);
+      const rVocal = createLR4Pair('lowpass', 6000);
+      const rAir = createLR4Pair('highpass', 6000);
 
       splitter.connect(lLow.input, leftIdx);
       splitter.connect(lAbove.input, leftIdx);
@@ -995,43 +1190,51 @@ export class StageAudioPlayer {
       lVocal.output.connect(vocalMonoSum);
       rVocal.output.connect(vocalMonoSum);
 
-      // Full-range center (Dolby Pro Logic II Music style): dry vocals boosted, boxy reverb mud cut, tight kick/air
-      const centerMudCut = ctx.createBiquadFilter();
-      centerMudCut.type = 'peaking';
-      centerMudCut.frequency.value = 240;
-      centerMudCut.Q.value = 0.90;
-      centerMudCut.gain.value = -5.5;
-
-      const centerVocalBoost = ctx.createBiquadFilter();
-      centerVocalBoost.type = 'peaking';
-      centerVocalBoost.frequency.value = 2200;
-      centerVocalBoost.Q.value = 0.70;
-      centerVocalBoost.gain.value = 3.6;
-
       const centerLowSum = ctx.createGain();
-      centerLowSum.gain.value = 0.22;
-      const centerLowHp = createLR4Pair('highpass', 72);
+      centerLowSum.gain.value = 0.46;
+      const centerLowHp = createLR4Pair('highpass', 180);
       lLow.output.connect(centerLowSum);
       rLow.output.connect(centerLowSum);
       centerLowSum.connect(centerLowHp.input);
 
       const centerAirSum = ctx.createGain();
-      centerAirSum.gain.value = 0.18;
+      centerAirSum.gain.value = 0.48;
       lAir.output.connect(centerAirSum);
       rAir.output.connect(centerAirSum);
 
       const centerFullSum = ctx.createGain();
-      centerFullSum.gain.value = 0.96;
-      vocalMonoSum.connect(centerMudCut);
-      centerMudCut.connect(centerVocalBoost);
-      centerVocalBoost.connect(centerFullSum);
+      centerFullSum.gain.value = 0.92;
+      vocalMonoSum.connect(centerFullSum);
       centerLowHp.output.connect(centerFullSum);
       centerAirSum.connect(centerFullSum);
-      centerFullSum.connect(centerAnalyser);
+
+      const centerMatrixGain = ctx.createGain();
+      centerMatrixGain.gain.value = 1.0;
+      centerFullSum.connect(centerMatrixGain);
+
+      // Dry Center Solo blend (0.5 * (L + R)) summed INTO the shared post-matrix 180 Hz 24 dB/oct Center HPF
+      const soloDrySum = ctx.createGain();
+      soloDrySum.gain.value = 0.5;
+      splitter.connect(soloDrySum, leftIdx);
+      splitter.connect(soloDrySum, rightIdx);
+      const centerSoloDirectGain = ctx.createGain();
+      centerSoloDirectGain.gain.value = 0;
+      soloDrySum.connect(centerSoloDirectGain);
+
+      // Shared post-matrix 180 Hz 24 dB/oct (LR4 / cascaded 2x Butterworth) HPF on BOTH C and C-Solo
+      const centerPostMixBus = ctx.createGain();
+      centerPostMixBus.gain.value = 1.0;
+      centerMatrixGain.connect(centerPostMixBus);
+      centerSoloDirectGain.connect(centerPostMixBus);
+      const centerHpf180 = createLR4Pair('highpass', 180);
+      centerPostMixBus.connect(centerHpf180.input);
+      centerHpf180.output.connect(centerAnalyser);
+
       centerAnalyser.connect(busGains.C);
+      cleanupNodes.push(centerPostMixBus);
 
       const vocalCancelGain = ctx.createGain();
-      vocalCancelGain.gain.value = -0.68;
+      vocalCancelGain.gain.value = -0.72;
       vocalMonoSum.connect(vocalCancelGain);
 
       const lowCenterTrim = ctx.createGain();
@@ -1039,7 +1242,7 @@ export class StageAudioPlayer {
       centerLowHp.output.connect(lowCenterTrim);
 
       const airCenterTrim = ctx.createGain();
-      airCenterTrim.gain.value = -0.36;
+      airCenterTrim.gain.value = -0.30;
       centerAirSum.connect(airCenterTrim);
 
       const frontLSum = ctx.createGain();
@@ -1073,25 +1276,33 @@ export class StageAudioPlayer {
       lfeFilter2.connect(lowAnalyser);
       lowAnalyser.connect(busGains.LFE);
 
-      // Directional mid-cancelled surround (L in SL, R in SR, clean Haas delay, zero slapback echo)
+      // Directional mid-cancelled surround (L in SL, R in SR)
       const surrMidCancel = ctx.createGain();
       surrMidCancel.gain.value = -0.88;
       vocalMonoSum.connect(surrMidCancel);
 
       const slMix = ctx.createGain();
-      slMix.gain.value = 0.85;
+      slMix.gain.value = 0.86;
+      const slAirSend = ctx.createGain();
+      slAirSend.gain.value = 0.45;
       lAbove.output.connect(slMix);
+      lAir.output.connect(slAirSend);
+      slAirSend.connect(slMix);
       surrMidCancel.connect(slMix);
 
       const srMix = ctx.createGain();
-      srMix.gain.value = 0.85;
+      srMix.gain.value = 0.86;
+      const srAirSend = ctx.createGain();
+      srAirSend.gain.value = 0.45;
       rAbove.output.connect(srMix);
+      rAir.output.connect(srAirSend);
+      srAirSend.connect(srMix);
       surrMidCancel.connect(srMix);
 
-      slHp.frequency.value = 150;
-      srHp.frequency.value = 150;
-      slLp.frequency.value = 9500;
-      srLp.frequency.value = 9500;
+      slHp.frequency.value = 300;
+      srHp.frequency.value = 300;
+      slLp.frequency.value = 16000;
+      srLp.frequency.value = 16000;
       slDelay.delayTime.value = 0.011;
       srDelay.delayTime.value = 0.015;
 
@@ -1107,14 +1318,81 @@ export class StageAudioPlayer {
       srDelay.connect(srAnalyser);
       srAnalyser.connect(busGains.SR);
 
+      // Dedicated SL/SR reverb send & damped wet feedback return (strictly SL/SR; never feeds C)
+      const ambienceInputGain = ctx.createGain();
+      ambienceInputGain.gain.value = 0;
+      const ambienceInputGainR = ctx.createGain();
+      ambienceInputGainR.gain.value = 0;
+      const ambDampL = ctx.createBiquadFilter();
+      ambDampL.type = 'lowpass';
+      ambDampL.frequency.value = 3200;
+      const ambDampR = ctx.createBiquadFilter();
+      ambDampR.type = 'lowpass';
+      ambDampR.frequency.value = 3200;
+      const ambDelayL = ctx.createDelay(0.12);
+      ambDelayL.delayTime.value = 0.026;
+      const ambDelayR = ctx.createDelay(0.12);
+      ambDelayR.delayTime.value = 0.031;
+      const ambFbL = ctx.createGain();
+      ambFbL.gain.value = 0;
+      const ambFbR = ctx.createGain();
+      ambFbR.gain.value = 0;
+      const slAmbienceGain = ctx.createGain();
+      slAmbienceGain.gain.value = 0;
+      const srAmbienceGain = ctx.createGain();
+      srAmbienceGain.gain.value = 0;
+
+      // Feed high-passed (>300 Hz) + hi-hat/air-preserved (<=16 kHz) SL/SR signals cleanly into the reverb tank
+      slLp.connect(ambienceInputGain);
+      ambienceInputGain.connect(ambDampL);
+      ambDampL.connect(ambDelayL);
+      ambDelayL.connect(ambFbL);
+      ambFbL.connect(ambDampL);
+      ambDelayL.connect(slAmbienceGain);
+      slAmbienceGain.connect(slAnalyser);
+
+      srLp.connect(ambienceInputGainR);
+      ambienceInputGainR.connect(ambDampR);
+      ambDampR.connect(ambDelayR);
+      ambDelayR.connect(ambFbR);
+      ambFbR.connect(ambDampR);
+      ambDelayR.connect(srAmbienceGain);
+      srAmbienceGain.connect(srAnalyser);
+
+      const biquadRefs: BiquadMatrixRefs = {
+        centerMatrixGain,
+        centerSoloDirectGain,
+        centerLowSum,
+        centerAirSum,
+        vocalCancelGain,
+        lowCenterTrim,
+        airCenterTrim,
+        surrMidCancel,
+        slMix,
+        srMix,
+        slLp,
+        srLp,
+        slDelay,
+        srDelay,
+        ambienceInputGain,
+        ambienceInputGainR,
+        slAmbienceGain,
+        srAmbienceGain,
+        ambFbL,
+        ambFbR,
+      };
+      this.biquadRefs = biquadRefs;
+      this.applyBiquadProfileParams(ctx, biquadRefs);
+
       routeBusOutputs();
       cleanupNodes.push(
         vocalMonoSum,
-        centerMudCut,
-        centerVocalBoost,
         centerLowSum,
         centerAirSum,
         centerFullSum,
+        centerMatrixGain,
+        soloDrySum,
+        centerSoloDirectGain,
         vocalCancelGain,
         lowCenterTrim,
         airCenterTrim,
@@ -1123,6 +1401,18 @@ export class StageAudioPlayer {
         surrMidCancel,
         slMix,
         srMix,
+        slAirSend,
+        srAirSend,
+        ambienceInputGain,
+        ambienceInputGainR,
+        ambDampL,
+        ambDampR,
+        ambDelayL,
+        ambDelayR,
+        ambFbL,
+        ambFbR,
+        slAmbienceGain,
+        srAmbienceGain,
       );
     }
 
@@ -1298,7 +1588,8 @@ export class StageAudioPlayer {
         const subSpec = this.computeSubBassSpectrum(this.lowAnalyser, this.bufLowFreq);
 
         const gains = computeEffectiveChannelGains(this.channels);
-        const centerWeight = this.upmixProfile === 'direct-discrete' ? 0.85 : 1.0;
+        const soloCenter = this.isCenterSoloActive();
+        const centerWeight = soloCenter ? 1.0 : this.upmixProfile === 'direct-discrete' ? 0.92 : 1.0;
         const surroundWeight = this.upmixProfile === 'ambient-hall' ? 1.15 : 0.96;
 
         const combinedLow = rmsLow * 0.58 + subSpec * 0.42;
