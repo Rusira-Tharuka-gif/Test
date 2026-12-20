@@ -1120,3 +1120,91 @@ test('realistic stereo song with alternating wide/narrow accompaniment keeps Cen
     `Expected minimal Center volume pumping (ratio < 1.20, got ${(maxRms / minRms).toFixed(3)}: ${winRms.map((v) => v.toFixed(3)).join(', ')})`,
   );
 });
+
+test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat, and never ducks during heavy bass hits', () => {
+  const sr = 48000;
+  const totalSec = 2.0;
+  const totalFrames = sr * totalSec;
+  const blockSize = 128;
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmix = new StreamingMatrixUpmix51(gains, 'cinema-pro', sr);
+
+  const inL = new Float32Array(totalFrames);
+  const inR = new Float32Array(totalFrames);
+
+  // Equal-amplitude centered tones: 250 Hz boxy mud + 2200 Hz dry vocal, PLUS heavy 55 Hz bass & 100 Hz kick in second half only
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sr;
+    const mud = 0.20 * Math.sin(2 * Math.PI * 250 * t);
+    const vocal = 0.20 * Math.sin(2 * Math.PI * 2200 * t);
+    const hasBass = t >= 1.0 ? 1 : 0;
+    const subBass = hasBass * 0.42 * Math.sin(2 * Math.PI * 55 * t);
+    const kickBeat = hasBass * 0.24 * Math.sin(2 * Math.PI * 100 * t);
+    inL[i] = mud + vocal + subBass + kickBeat;
+    inR[i] = mud + vocal + subBass + kickBeat;
+  }
+
+  const fl = new Float32Array(totalFrames);
+  const fr = new Float32Array(totalFrames);
+  const c = new Float32Array(totalFrames);
+  const lfe = new Float32Array(totalFrames);
+  const sl = new Float32Array(totalFrames);
+  const srOut = new Float32Array(totalFrames);
+  const stL = new Float32Array(totalFrames);
+  const stR = new Float32Array(totalFrames);
+
+  for (let pos = 0; pos < totalFrames; pos += blockSize) {
+    const n = Math.min(blockSize, totalFrames - pos);
+    upmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + n),
+      inR.subarray(pos, pos + n),
+      fl.subarray(pos, pos + n),
+      fr.subarray(pos, pos + n),
+      c.subarray(pos, pos + n),
+      lfe.subarray(pos, pos + n),
+      sl.subarray(pos, pos + n),
+      srOut.subarray(pos, pos + n),
+      stL.subarray(pos, pos + n),
+      stR.subarray(pos, pos + n),
+      n,
+    );
+  }
+
+  const measureToneWindow = (buf: Float32Array, startSec: number, endSec: number, freqHz: number): number => {
+    const start = Math.floor(sr * startSec);
+    const end = Math.floor(sr * endSec);
+    const len = end - start;
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < end; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / len;
+  };
+
+  // 1) Dry 2.2 kHz vocal is decisively hotter than 250 Hz boxy reverb mud in Center
+  const cMudNoBass = measureToneWindow(c, 0.35, 0.90, 250);
+  const cVocNoBass = measureToneWindow(c, 0.35, 0.90, 2200);
+  assert.ok(
+    cVocNoBass / cMudNoBass > 1.65,
+    `Expected 2.2 kHz dry vocal well above 250 Hz reverb mud (>1.65x), got voc=${cVocNoBass.toFixed(4)} mud=${cMudNoBass.toFixed(4)}`,
+  );
+
+  // 2) Heavy 55 Hz sub + 100 Hz kick does NOT duck Center vocals in discrete C OR stereo preview downmix
+  const cVocWithBass = measureToneWindow(c, 1.35, 1.90, 2200);
+  const stVocNoBass = measureToneWindow(stL, 0.35, 0.90, 2200);
+  const stVocWithBass = measureToneWindow(stL, 1.35, 1.90, 2200);
+  const cDuckRatio = cVocWithBass / cVocNoBass;
+  const stDuckRatio = stVocWithBass / stVocNoBass;
+  assert.ok(
+    cDuckRatio > 0.95 && cDuckRatio < 1.05,
+    `Expected zero bass ducking on discrete Center vocal (ratio 0.95..1.05, got ${cDuckRatio.toFixed(4)})`,
+  );
+  assert.ok(
+    stDuckRatio > 0.95 && stDuckRatio < 1.05,
+    `Expected zero bass ducking on app stereo preview vocal (ratio 0.95..1.05, got ${stDuckRatio.toFixed(4)})`,
+  );
+});
+

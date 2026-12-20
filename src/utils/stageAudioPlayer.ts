@@ -645,15 +645,30 @@ export class StageAudioPlayer {
       shaper.connect(ctx.destination);
       outputLimiter = shaper;
     } else {
-      const safetyLimiter = ctx.createDynamicsCompressor();
-      safetyLimiter.threshold.setValueAtTime(-1.5, nowStart);
-      safetyLimiter.knee.setValueAtTime(6, nowStart);
-      safetyLimiter.ratio.setValueAtTime(12, nowStart);
-      safetyLimiter.attack.setValueAtTime(0.002, nowStart);
-      safetyLimiter.release.setValueAtTime(0.08, nowStart);
-      masterSum.connect(safetyLimiter);
-      safetyLimiter.connect(ctx.destination);
-      outputLimiter = safetyLimiter;
+      // Zero-pumping soft peak guard for stereo browser/app preview (never ducks Center vocals during heavy LFE bass drops)
+      const curveLen = 1025;
+      const limiterCurve = new Float32Array(curveLen);
+      for (let i = 0; i < curveLen; i++) {
+        const x = (i / (curveLen - 1)) * 2 - 1;
+        const absX = Math.abs(x);
+        limiterCurve[i] =
+          absX <= 0.82
+            ? x
+            : Math.sign(x) * (0.82 + 0.15 * Math.tanh((absX - 0.82) / 0.15));
+      }
+      const shaper = ctx.createWaveShaper();
+      shaper.curve = limiterCurve;
+      shaper.oversample = 'none';
+      try {
+        shaper.channelCount = 2;
+        shaper.channelCountMode = 'explicit';
+        shaper.channelInterpretation = 'speakers';
+      } catch {
+        // Safe fallback
+      }
+      masterSum.connect(shaper);
+      shaper.connect(ctx.destination);
+      outputLimiter = shaper;
     }
 
     // Full-band logarithmic visualizer tap connected directly to live media stream
@@ -980,23 +995,37 @@ export class StageAudioPlayer {
       lVocal.output.connect(vocalMonoSum);
       rVocal.output.connect(vocalMonoSum);
 
-      // Full-range center (Dolby Pro Logic II Music style): beat/kick punch (65–175 Hz) + vocals + air
+      // Full-range center (Dolby Pro Logic II Music style): dry vocals boosted, boxy reverb mud cut, tight kick/air
+      const centerMudCut = ctx.createBiquadFilter();
+      centerMudCut.type = 'peaking';
+      centerMudCut.frequency.value = 250;
+      centerMudCut.Q.value = 0.85;
+      centerMudCut.gain.value = -3.0;
+
+      const centerVocalBoost = ctx.createBiquadFilter();
+      centerVocalBoost.type = 'peaking';
+      centerVocalBoost.frequency.value = 2200;
+      centerVocalBoost.Q.value = 0.75;
+      centerVocalBoost.gain.value = 2.3;
+
       const centerLowSum = ctx.createGain();
-      centerLowSum.gain.value = 0.42;
-      const centerLowHp = createLR4Pair('highpass', 65);
+      centerLowSum.gain.value = 0.29;
+      const centerLowHp = createLR4Pair('highpass', 74);
       lLow.output.connect(centerLowSum);
       rLow.output.connect(centerLowSum);
       centerLowSum.connect(centerLowHp.input);
 
       const centerAirSum = ctx.createGain();
-      centerAirSum.gain.value = 0.36;
+      centerAirSum.gain.value = 0.26;
       lAir.output.connect(centerAirSum);
       rAir.output.connect(centerAirSum);
 
       const centerFullSum = ctx.createGain();
-      centerFullSum.gain.value = 0.78;
+      centerFullSum.gain.value = 0.86;
+      vocalMonoSum.connect(centerMudCut);
+      centerMudCut.connect(centerVocalBoost);
+      centerVocalBoost.connect(centerFullSum);
       centerLowHp.output.connect(centerFullSum);
-      vocalMonoSum.connect(centerFullSum);
       centerAirSum.connect(centerFullSum);
       centerFullSum.connect(centerAnalyser);
       centerAnalyser.connect(busGains.C);
@@ -1081,6 +1110,8 @@ export class StageAudioPlayer {
       routeBusOutputs();
       cleanupNodes.push(
         vocalMonoSum,
+        centerMudCut,
+        centerVocalBoost,
         centerLowSum,
         centerAirSum,
         centerFullSum,

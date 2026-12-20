@@ -827,6 +827,27 @@ function createButterworthHpfCoeffs(cutoffHz: number, sampleRate: number): Biqua
   };
 }
 
+function createPeakingEqCoeffs(
+  freqHz: number,
+  q: number,
+  gainDb: number,
+  sampleRate: number,
+): BiquadCoeffs {
+  const A = Math.pow(10, gainDb / 40);
+  const w0 = (2 * Math.PI * freqHz) / sampleRate;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const alpha = sinW0 / (2 * q);
+  const a0 = 1 + alpha / A;
+  return {
+    b0: (1 + alpha * A) / a0,
+    b1: (-2 * cosW0) / a0,
+    b2: (1 - alpha * A) / a0,
+    a1: (-2 * cosW0) / a0,
+    a2: (1 - alpha / A) / a0,
+  };
+}
+
 class BiquadStage {
   private x1 = 0;
   private x2 = 0;
@@ -991,10 +1012,10 @@ export function downmixSixChannelsToStereo(
 ): void {
   for (let i = 0; i < count; i++) {
     const idx = offset + i;
-    const cScaled = c[idx] * Math.SQRT1_2;
-    const lfeScaled = lfe[idx] * 0.55;
-    const rawL = (fl[idx] + cScaled + lfeScaled + sl[idx] * 0.65) * 0.78;
-    const rawR = (fr[idx] + cScaled + lfeScaled + sr[idx] * 0.65) * 0.78;
+    const cScaled = c[idx] * 0.78;
+    const lfeScaled = lfe[idx] * 0.34;
+    const rawL = (fl[idx] + cScaled + lfeScaled + sl[idx] * 0.68) * 0.70;
+    const rawR = (fr[idx] + cScaled + lfeScaled + sr[idx] * 0.68) * 0.70;
     outL[idx] = softLimit95(rawL);
     outR[idx] = softLimit95(rawR);
   }
@@ -1040,8 +1061,10 @@ export class StreamingMatrixUpmix51 {
   private readonly hp175C: BiquadCoeffs;
   private readonly lp5500C: BiquadCoeffs;
   private readonly hp5500C: BiquadCoeffs;
-  // 20 cascaded biquads * 4 state variables [x1, x2, y1, y2] = 80 doubles
-  private readonly fltState = new Float64Array(80);
+  private readonly cMudCutC: BiquadCoeffs;
+  private readonly cVocBoostC: BiquadCoeffs;
+  // 22 biquad stages * 4 state variables [x1, x2, y1, y2] = 88 doubles
+  private readonly fltState = new Float64Array(88);
 
   // Reusable L1-cache-resident sub-block scratch buffers
   private readonly bufLLow = new Float64Array(BLOCK_FRAMES);
@@ -1150,11 +1173,13 @@ export class StreamingMatrixUpmix51 {
     this.gainSmoothAlpha = 1 - Math.exp(-1 / (sampleRate * 0.015));
 
     this.lfeC = createButterworthLpfCoeffs(115, sampleRate);
-    this.hpSubC = createButterworthHpfCoeffs(65, sampleRate);
+    this.hpSubC = createButterworthHpfCoeffs(70, sampleRate);
     this.lp175C = createButterworthLpfCoeffs(175, sampleRate);
     this.hp175C = createButterworthHpfCoeffs(175, sampleRate);
     this.lp5500C = createButterworthLpfCoeffs(5500, sampleRate);
     this.hp5500C = createButterworthHpfCoeffs(5500, sampleRate);
+    this.cMudCutC = createPeakingEqCoeffs(250, 0.85, -3.0, sampleRate);
+    this.cVocBoostC = createPeakingEqCoeffs(2200, 0.75, 2.3, sampleRate);
 
     const dt = 1 / sampleRate;
     const rcSurHp = 1 / (2 * Math.PI * 150);
@@ -1167,7 +1192,7 @@ export class StreamingMatrixUpmix51 {
     this.corrAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.008));
     this.corrReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.080));
     this.centerAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.012));
-    this.centerReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.320));
+    this.centerReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.420));
 
     this.tapDiffSL = Math.max(2, Math.round(sampleRate * 0.026));
     this.tapDiffSR = Math.max(2, Math.round(sampleRate * 0.031));
@@ -1183,9 +1208,9 @@ export class StreamingMatrixUpmix51 {
     this.profile = profile;
     const dt = 1 / this.sampleRate;
     if (profile === 'direct-discrete') {
-      this.centerAmt = 0.82;
-      this.centerLowAmt = 0.90;
-      this.centerAirAmt = 0.78;
+      this.centerAmt = 0.88;
+      this.centerLowAmt = 0.68;
+      this.centerAirAmt = 0.56;
       this.lowCenterCancel = 0.42;
       this.airCenterCancel = 0.50;
       this.vocalCancel = 0.98;
@@ -1201,9 +1226,9 @@ export class StreamingMatrixUpmix51 {
       const rcLp = 1 / (2 * Math.PI * 12000);
       this.alphaSurLp = dt / (rcLp + dt);
     } else if (profile === 'ambient-hall') {
-      this.centerAmt = 0.74;
-      this.centerLowAmt = 0.78;
-      this.centerAirAmt = 0.68;
+      this.centerAmt = 0.82;
+      this.centerLowAmt = 0.58;
+      this.centerAirAmt = 0.46;
       this.lowCenterCancel = 0.28;
       this.airCenterCancel = 0.36;
       this.vocalCancel = 0.90;
@@ -1220,9 +1245,9 @@ export class StreamingMatrixUpmix51 {
       this.alphaSurLp = dt / (rcLp + dt);
     } else {
       // 'cinema-pro'
-      this.centerAmt = 0.78;
-      this.centerLowAmt = 0.85;
-      this.centerAirAmt = 0.72;
+      this.centerAmt = 0.86;
+      this.centerLowAmt = 0.64;
+      this.centerAirAmt = 0.52;
       this.lowCenterCancel = 0.36;
       this.airCenterCancel = 0.44;
       this.vocalCancel = 0.96;
@@ -1400,6 +1425,29 @@ export class StreamingMatrixUpmix51 {
     const earlyDiffMix = this.earlyDiffMix;
     const isDirect = this.profile === 'direct-discrete';
 
+    const fs = this.fltState;
+    const mc = this.cMudCutC;
+    const mcB0 = mc.b0;
+    const mcB1 = mc.b1;
+    const mcB2 = mc.b2;
+    const mcA1 = mc.a1;
+    const mcA2 = mc.a2;
+    let mcX1 = fs[80];
+    let mcX2 = fs[81];
+    let mcY1 = fs[82];
+    let mcY2 = fs[83];
+
+    const vb = this.cVocBoostC;
+    const vbB0 = vb.b0;
+    const vbB1 = vb.b1;
+    const vbB2 = vb.b2;
+    const vbA1 = vb.a1;
+    const vbA2 = vb.a2;
+    let vbX1 = fs[84];
+    let vbX2 = fs[85];
+    let vbY1 = fs[86];
+    let vbY2 = fs[87];
+
     let pcmIdx = pcmStartIdx;
     let byteOffset = fallbackByteOffset;
 
@@ -1441,8 +1489,8 @@ export class StreamingMatrixUpmix51 {
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
 
       let targetVocalCorr = 0;
-      if (vCorrNorm > 0.08) {
-        const t = vCorrNorm >= 0.44 ? 1 : (vCorrNorm - 0.08) / 0.36;
+      if (vCorrNorm > 0.09) {
+        const t = vCorrNorm >= 0.36 ? 1 : (vCorrNorm - 0.09) / 0.27;
         targetVocalCorr = t * t * (3 - 2 * t);
       }
       const exactMonoOnset =
@@ -1455,7 +1503,7 @@ export class StreamingMatrixUpmix51 {
       }
       const vocalCenterCorr = smoothedVocalCorr;
 
-      // Full-range low-band (65–175 Hz kick/beat punch) correlation tracking for Center
+      // Full-range low-band (74–175 Hz kick/beat punch) correlation tracking for Center
       const lowMid = (lLow + rLow) * 0.5;
       const lowSide = (lLow - rLow) * 0.5;
       lowPwrL = lowPwrL * ps + lLow * lLow * pa;
@@ -1506,10 +1554,21 @@ export class StreamingMatrixUpmix51 {
       const surrCancel = smoothedSurrCancel;
 
       const extractedCenter = vMid * vocalCenterCorr;
+      const cMudY = mcB0 * extractedCenter + mcB1 * mcX1 + mcB2 * mcX2 - mcA1 * mcY1 - mcA2 * mcY2;
+      mcX2 = mcX1;
+      mcX1 = extractedCenter;
+      mcY2 = mcY1;
+      mcY1 = cMudY;
+      const cVocDry = vbB0 * cMudY + vbB1 * vbX1 + vbB2 * vbX2 - vbA1 * vbY1 - vbA2 * vbY2;
+      vbX2 = vbX1;
+      vbX1 = cMudY;
+      vbY2 = vbY1;
+      vbY1 = cVocDry;
+
       const extractedLowCenter = lowMid * lowCenterCorr;
       const extractedAirCenter = airMid * airCenterCorr;
       const fullRangeCenter =
-        extractedCenter + extractedLowCenter * centerLowAmt + extractedAirCenter * centerAirAmt;
+        cVocDry + extractedLowCenter * centerLowAmt + extractedAirCenter * centerAirAmt;
 
       const diffLR = vPwrL - vPwrR;
       const absDiffLR = diffLR < 0 ? -diffLR : diffLR;
@@ -1699,6 +1758,15 @@ export class StreamingMatrixUpmix51 {
 
     this.idxSL = iSL;
     this.idxSR = iSR;
+
+    fs[80] = mcX1;
+    fs[81] = mcX2;
+    fs[82] = mcY1;
+    fs[83] = mcY2;
+    fs[84] = vbX1;
+    fs[85] = vbX2;
+    fs[86] = vbY1;
+    fs[87] = vbY2;
   }
 
   private mixSubBlockFloat(
@@ -1803,6 +1871,29 @@ export class StreamingMatrixUpmix51 {
     const earlyDiffMix = this.earlyDiffMix;
     const isDirect = this.profile === 'direct-discrete';
 
+    const fs = this.fltState;
+    const mc = this.cMudCutC;
+    const mcB0 = mc.b0;
+    const mcB1 = mc.b1;
+    const mcB2 = mc.b2;
+    const mcA1 = mc.a1;
+    const mcA2 = mc.a2;
+    let mcX1 = fs[80];
+    let mcX2 = fs[81];
+    let mcY1 = fs[82];
+    let mcY2 = fs[83];
+
+    const vb = this.cVocBoostC;
+    const vbB0 = vb.b0;
+    const vbB1 = vb.b1;
+    const vbB2 = vb.b2;
+    const vbA1 = vb.a1;
+    const vbA2 = vb.a2;
+    let vbX1 = fs[84];
+    let vbX2 = fs[85];
+    let vbY1 = fs[86];
+    let vbY2 = fs[87];
+
     for (let k = 0; k < count; k++) {
       const l = leftIn[sOff + k];
       const r = rightIn[sOff + k];
@@ -1841,8 +1932,8 @@ export class StreamingMatrixUpmix51 {
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
 
       let targetVocalCorr = 0;
-      if (vCorrNorm > 0.08) {
-        const t = vCorrNorm >= 0.44 ? 1 : (vCorrNorm - 0.08) / 0.36;
+      if (vCorrNorm > 0.09) {
+        const t = vCorrNorm >= 0.36 ? 1 : (vCorrNorm - 0.09) / 0.27;
         targetVocalCorr = t * t * (3 - 2 * t);
       }
       const exactMonoOnset =
@@ -1855,7 +1946,7 @@ export class StreamingMatrixUpmix51 {
       }
       const vocalCenterCorr = smoothedVocalCorr;
 
-      // Full-range low-band (65–175 Hz kick/beat punch) correlation tracking for Center
+      // Full-range low-band (74–175 Hz kick/beat punch) correlation tracking for Center
       const lowMid = (lLow + rLow) * 0.5;
       const lowSide = (lLow - rLow) * 0.5;
       lowPwrL = lowPwrL * ps + lLow * lLow * pa;
@@ -1906,10 +1997,21 @@ export class StreamingMatrixUpmix51 {
       const surrCancel = smoothedSurrCancel;
 
       const extractedCenter = vMid * vocalCenterCorr;
+      const cMudY = mcB0 * extractedCenter + mcB1 * mcX1 + mcB2 * mcX2 - mcA1 * mcY1 - mcA2 * mcY2;
+      mcX2 = mcX1;
+      mcX1 = extractedCenter;
+      mcY2 = mcY1;
+      mcY1 = cMudY;
+      const cVocDry = vbB0 * cMudY + vbB1 * vbX1 + vbB2 * vbX2 - vbA1 * vbY1 - vbA2 * vbY2;
+      vbX2 = vbX1;
+      vbX1 = cMudY;
+      vbY2 = vbY1;
+      vbY1 = cVocDry;
+
       const extractedLowCenter = lowMid * lowCenterCorr;
       const extractedAirCenter = airMid * airCenterCorr;
       const fullRangeCenter =
-        extractedCenter + extractedLowCenter * centerLowAmt + extractedAirCenter * centerAirAmt;
+        cVocDry + extractedLowCenter * centerLowAmt + extractedAirCenter * centerAirAmt;
 
       const diffLR = vPwrL - vPwrR;
       const absDiffLR = diffLR < 0 ? -diffLR : diffLR;
@@ -2065,6 +2167,15 @@ export class StreamingMatrixUpmix51 {
 
     this.idxSL = iSL;
     this.idxSR = iSR;
+
+    fs[80] = mcX1;
+    fs[81] = mcX2;
+    fs[82] = mcY1;
+    fs[83] = mcY2;
+    fs[84] = vbX1;
+    fs[85] = vbX2;
+    fs[86] = vbY1;
+    fs[87] = vbY2;
   }
 
   /**
