@@ -616,7 +616,7 @@ export class StageAudioPlayer {
     }
     const nowStart = ctx.currentTime;
     masterSum.gain.setValueAtTime(0.0001, nowStart);
-    masterSum.gain.linearRampToValueAtTime(0.85, nowStart + 0.02);
+    masterSum.gain.linearRampToValueAtTime(useDiscreteSixOut ? 0.85 : 0.74, nowStart + 0.02);
 
     let outputLimiter: AudioNode;
     if (useDiscreteSixOut) {
@@ -645,16 +645,16 @@ export class StageAudioPlayer {
       shaper.connect(ctx.destination);
       outputLimiter = shaper;
     } else {
-      // Zero-pumping soft peak guard for stereo browser/app preview (never ducks Center vocals during heavy LFE bass drops)
+      // Zero-pumping soft peak guard for stereo browser/app preview (keeps phone/mobile DAC headroom clean so OS limiters never duck Center vocals on bass hits)
       const curveLen = 1025;
       const limiterCurve = new Float32Array(curveLen);
       for (let i = 0; i < curveLen; i++) {
         const x = (i / (curveLen - 1)) * 2 - 1;
         const absX = Math.abs(x);
         limiterCurve[i] =
-          absX <= 0.82
+          absX <= 0.88
             ? x
-            : Math.sign(x) * (0.82 + 0.15 * Math.tanh((absX - 0.82) / 0.15));
+            : Math.sign(x) * (0.88 + 0.10 * Math.tanh((absX - 0.88) / 0.10));
       }
       const shaper = ctx.createWaveShaper();
       shaper.curve = limiterCurve;
@@ -998,30 +998,30 @@ export class StageAudioPlayer {
       // Full-range center (Dolby Pro Logic II Music style): dry vocals boosted, boxy reverb mud cut, tight kick/air
       const centerMudCut = ctx.createBiquadFilter();
       centerMudCut.type = 'peaking';
-      centerMudCut.frequency.value = 250;
-      centerMudCut.Q.value = 0.85;
-      centerMudCut.gain.value = -3.0;
+      centerMudCut.frequency.value = 240;
+      centerMudCut.Q.value = 0.90;
+      centerMudCut.gain.value = -5.5;
 
       const centerVocalBoost = ctx.createBiquadFilter();
       centerVocalBoost.type = 'peaking';
       centerVocalBoost.frequency.value = 2200;
-      centerVocalBoost.Q.value = 0.75;
-      centerVocalBoost.gain.value = 2.3;
+      centerVocalBoost.Q.value = 0.70;
+      centerVocalBoost.gain.value = 3.6;
 
       const centerLowSum = ctx.createGain();
-      centerLowSum.gain.value = 0.29;
-      const centerLowHp = createLR4Pair('highpass', 74);
+      centerLowSum.gain.value = 0.22;
+      const centerLowHp = createLR4Pair('highpass', 72);
       lLow.output.connect(centerLowSum);
       rLow.output.connect(centerLowSum);
       centerLowSum.connect(centerLowHp.input);
 
       const centerAirSum = ctx.createGain();
-      centerAirSum.gain.value = 0.26;
+      centerAirSum.gain.value = 0.18;
       lAir.output.connect(centerAirSum);
       rAir.output.connect(centerAirSum);
 
       const centerFullSum = ctx.createGain();
-      centerFullSum.gain.value = 0.86;
+      centerFullSum.gain.value = 0.96;
       vocalMonoSum.connect(centerMudCut);
       centerMudCut.connect(centerVocalBoost);
       centerVocalBoost.connect(centerFullSum);

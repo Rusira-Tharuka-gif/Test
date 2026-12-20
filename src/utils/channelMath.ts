@@ -1012,10 +1012,10 @@ export function downmixSixChannelsToStereo(
 ): void {
   for (let i = 0; i < count; i++) {
     const idx = offset + i;
-    const cScaled = c[idx] * 0.78;
-    const lfeScaled = lfe[idx] * 0.34;
-    const rawL = (fl[idx] + cScaled + lfeScaled + sl[idx] * 0.68) * 0.70;
-    const rawR = (fr[idx] + cScaled + lfeScaled + sr[idx] * 0.68) * 0.70;
+    const cScaled = c[idx] * 0.86;
+    const lfeScaled = lfe[idx] * 0.22;
+    const rawL = (fl[idx] * 0.76 + cScaled + lfeScaled + sl[idx] * 0.80) * 0.56;
+    const rawR = (fr[idx] * 0.76 + cScaled + lfeScaled + sr[idx] * 0.80) * 0.56;
     outL[idx] = softLimit95(rawL);
     outR[idx] = softLimit95(rawR);
   }
@@ -1173,13 +1173,13 @@ export class StreamingMatrixUpmix51 {
     this.gainSmoothAlpha = 1 - Math.exp(-1 / (sampleRate * 0.015));
 
     this.lfeC = createButterworthLpfCoeffs(115, sampleRate);
-    this.hpSubC = createButterworthHpfCoeffs(70, sampleRate);
+    this.hpSubC = createButterworthHpfCoeffs(72, sampleRate);
     this.lp175C = createButterworthLpfCoeffs(175, sampleRate);
     this.hp175C = createButterworthHpfCoeffs(175, sampleRate);
     this.lp5500C = createButterworthLpfCoeffs(5500, sampleRate);
     this.hp5500C = createButterworthHpfCoeffs(5500, sampleRate);
-    this.cMudCutC = createPeakingEqCoeffs(250, 0.85, -3.0, sampleRate);
-    this.cVocBoostC = createPeakingEqCoeffs(2200, 0.75, 2.3, sampleRate);
+    this.cMudCutC = createPeakingEqCoeffs(240, 0.90, -5.5, sampleRate);
+    this.cVocBoostC = createPeakingEqCoeffs(2200, 0.70, 3.6, sampleRate);
 
     const dt = 1 / sampleRate;
     const rcSurHp = 1 / (2 * Math.PI * 150);
@@ -1192,7 +1192,7 @@ export class StreamingMatrixUpmix51 {
     this.corrAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.008));
     this.corrReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.080));
     this.centerAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.012));
-    this.centerReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.420));
+    this.centerReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.095));
 
     this.tapDiffSL = Math.max(2, Math.round(sampleRate * 0.026));
     this.tapDiffSR = Math.max(2, Math.round(sampleRate * 0.031));
@@ -1208,9 +1208,9 @@ export class StreamingMatrixUpmix51 {
     this.profile = profile;
     const dt = 1 / this.sampleRate;
     if (profile === 'direct-discrete') {
-      this.centerAmt = 0.88;
-      this.centerLowAmt = 0.68;
-      this.centerAirAmt = 0.56;
+      this.centerAmt = 0.98;
+      this.centerLowAmt = 0.62;
+      this.centerAirAmt = 0.46;
       this.lowCenterCancel = 0.42;
       this.airCenterCancel = 0.50;
       this.vocalCancel = 0.98;
@@ -1226,9 +1226,9 @@ export class StreamingMatrixUpmix51 {
       const rcLp = 1 / (2 * Math.PI * 12000);
       this.alphaSurLp = dt / (rcLp + dt);
     } else if (profile === 'ambient-hall') {
-      this.centerAmt = 0.82;
-      this.centerLowAmt = 0.58;
-      this.centerAirAmt = 0.46;
+      this.centerAmt = 0.92;
+      this.centerLowAmt = 0.52;
+      this.centerAirAmt = 0.38;
       this.lowCenterCancel = 0.28;
       this.airCenterCancel = 0.36;
       this.vocalCancel = 0.90;
@@ -1245,9 +1245,9 @@ export class StreamingMatrixUpmix51 {
       this.alphaSurLp = dt / (rcLp + dt);
     } else {
       // 'cinema-pro'
-      this.centerAmt = 0.86;
-      this.centerLowAmt = 0.64;
-      this.centerAirAmt = 0.52;
+      this.centerAmt = 0.96;
+      this.centerLowAmt = 0.58;
+      this.centerAirAmt = 0.42;
       this.lowCenterCancel = 0.36;
       this.airCenterCancel = 0.44;
       this.vocalCancel = 0.96;
@@ -1489,8 +1489,8 @@ export class StreamingMatrixUpmix51 {
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
 
       let targetVocalCorr = 0;
-      if (vCorrNorm > 0.09) {
-        const t = vCorrNorm >= 0.36 ? 1 : (vCorrNorm - 0.09) / 0.27;
+      if (vCorrNorm > 0.12) {
+        const t = vCorrNorm >= 0.36 ? 1 : (vCorrNorm - 0.12) / 0.24;
         targetVocalCorr = t * t * (3 - 2 * t);
       }
       const exactMonoOnset =
@@ -1503,7 +1503,7 @@ export class StreamingMatrixUpmix51 {
       }
       const vocalCenterCorr = smoothedVocalCorr;
 
-      // Full-range low-band (74–175 Hz kick/beat punch) correlation tracking for Center
+      // Full-range low-band (72–175 Hz kick/beat punch) correlation tracking for Center
       const lowMid = (lLow + rLow) * 0.5;
       const lowSide = (lLow - rLow) * 0.5;
       lowPwrL = lowPwrL * ps + lLow * lLow * pa;
@@ -1515,8 +1515,8 @@ export class StreamingMatrixUpmix51 {
       const rawLowCorr = (2 * lowPwrCross) / lowTotalPwr;
       const lowCorrNorm = rawLowCorr > 1 ? 1 : rawLowCorr < -1 ? -1 : rawLowCorr;
       let targetLowCorr = 0;
-      if (lowCorrNorm > 0.08) {
-        const lt = lowCorrNorm >= 0.44 ? 1 : (lowCorrNorm - 0.08) / 0.36;
+      if (lowCorrNorm > 0.24) {
+        const lt = lowCorrNorm >= 0.64 ? 1 : (lowCorrNorm - 0.24) / 0.40;
         targetLowCorr = lt * lt * (3 - 2 * lt);
       }
       smoothedLowCorr +=
@@ -1535,8 +1535,8 @@ export class StreamingMatrixUpmix51 {
       const rawAirCorr = (2 * airPwrCross) / airTotalPwr;
       const airCorrNorm = rawAirCorr > 1 ? 1 : rawAirCorr < -1 ? -1 : rawAirCorr;
       let targetAirCorr = 0;
-      if (airCorrNorm > 0.08) {
-        const at = airCorrNorm >= 0.44 ? 1 : (airCorrNorm - 0.08) / 0.36;
+      if (airCorrNorm > 0.24) {
+        const at = airCorrNorm >= 0.64 ? 1 : (airCorrNorm - 0.24) / 0.40;
         targetAirCorr = at * at * (3 - 2 * at);
       }
       smoothedAirCorr +=
@@ -1932,8 +1932,8 @@ export class StreamingMatrixUpmix51 {
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
 
       let targetVocalCorr = 0;
-      if (vCorrNorm > 0.09) {
-        const t = vCorrNorm >= 0.36 ? 1 : (vCorrNorm - 0.09) / 0.27;
+      if (vCorrNorm > 0.12) {
+        const t = vCorrNorm >= 0.36 ? 1 : (vCorrNorm - 0.12) / 0.24;
         targetVocalCorr = t * t * (3 - 2 * t);
       }
       const exactMonoOnset =
@@ -1946,7 +1946,7 @@ export class StreamingMatrixUpmix51 {
       }
       const vocalCenterCorr = smoothedVocalCorr;
 
-      // Full-range low-band (74–175 Hz kick/beat punch) correlation tracking for Center
+      // Full-range low-band (72–175 Hz kick/beat punch) correlation tracking for Center
       const lowMid = (lLow + rLow) * 0.5;
       const lowSide = (lLow - rLow) * 0.5;
       lowPwrL = lowPwrL * ps + lLow * lLow * pa;
@@ -1958,8 +1958,8 @@ export class StreamingMatrixUpmix51 {
       const rawLowCorr = (2 * lowPwrCross) / lowTotalPwr;
       const lowCorrNorm = rawLowCorr > 1 ? 1 : rawLowCorr < -1 ? -1 : rawLowCorr;
       let targetLowCorr = 0;
-      if (lowCorrNorm > 0.08) {
-        const lt = lowCorrNorm >= 0.44 ? 1 : (lowCorrNorm - 0.08) / 0.36;
+      if (lowCorrNorm > 0.24) {
+        const lt = lowCorrNorm >= 0.64 ? 1 : (lowCorrNorm - 0.24) / 0.40;
         targetLowCorr = lt * lt * (3 - 2 * lt);
       }
       smoothedLowCorr +=
@@ -1978,8 +1978,8 @@ export class StreamingMatrixUpmix51 {
       const rawAirCorr = (2 * airPwrCross) / airTotalPwr;
       const airCorrNorm = rawAirCorr > 1 ? 1 : rawAirCorr < -1 ? -1 : rawAirCorr;
       let targetAirCorr = 0;
-      if (airCorrNorm > 0.08) {
-        const at = airCorrNorm >= 0.44 ? 1 : (airCorrNorm - 0.08) / 0.36;
+      if (airCorrNorm > 0.24) {
+        const at = airCorrNorm >= 0.64 ? 1 : (airCorrNorm - 0.24) / 0.40;
         targetAirCorr = at * at * (3 - 2 * at);
       }
       smoothedAirCorr +=

@@ -1188,8 +1188,8 @@ test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat
   const cMudNoBass = measureToneWindow(c, 0.35, 0.90, 250);
   const cVocNoBass = measureToneWindow(c, 0.35, 0.90, 2200);
   assert.ok(
-    cVocNoBass / cMudNoBass > 1.65,
-    `Expected 2.2 kHz dry vocal well above 250 Hz reverb mud (>1.65x), got voc=${cVocNoBass.toFixed(4)} mud=${cMudNoBass.toFixed(4)}`,
+    cVocNoBass / cMudNoBass > 2.0,
+    `Expected 2.2 kHz dry vocal well above 250 Hz boxy reverb mud (>2.0x), got voc=${cVocNoBass.toFixed(4)} mud=${cMudNoBass.toFixed(4)}`,
   );
 
   // 2) Heavy 55 Hz sub + 100 Hz kick does NOT duck Center vocals in discrete C OR stereo preview downmix
@@ -1207,4 +1207,82 @@ test('Center strips 250 Hz reverb mud, boosts 2.2 kHz lead vocals over kick beat
     `Expected zero bass ducking on app stereo preview vocal (ratio 0.95..1.05, got ${stDuckRatio.toFixed(4)})`,
   );
 });
+
+test('hot-mastered remix keeps stereo bass/reverb intro tame in Center and prevents bass hits from ducking Center vocals in app preview', () => {
+  const sr = 48000;
+  const totalSec = 2.0;
+  const totalFrames = sr * totalSec;
+  const blockSize = 128;
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmix = new StreamingMatrixUpmix51(gains, 'cinema-pro', sr);
+
+  const inL = new Float32Array(totalFrames);
+  const inR = new Float32Array(totalFrames);
+
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sr;
+    const isHotBassHalf = t >= 1.0 ? 1 : 0;
+    // Continuous centered 2.2 kHz dry lead vocal throughout; hot 50 Hz sub + 105 Hz kick + wide 320 Hz reverb enter at t=1.0s
+    const vocal = 0.36 * Math.sin(2 * Math.PI * 2200 * t);
+    const hotSub = isHotBassHalf * 0.42 * Math.sin(2 * Math.PI * 50 * t);
+    const hotKick = isHotBassHalf * 0.32 * Math.sin(2 * Math.PI * 105 * t);
+    const wideReverb = isHotBassHalf * 0.28 * Math.sin(2 * Math.PI * 320 * t);
+    inL[i] = Math.max(-0.96, Math.min(0.96, vocal + hotSub + hotKick + wideReverb));
+    inR[i] = Math.max(-0.96, Math.min(0.96, vocal + hotSub + hotKick - wideReverb * 0.85));
+  }
+
+  const fl = new Float32Array(totalFrames);
+  const fr = new Float32Array(totalFrames);
+  const c = new Float32Array(totalFrames);
+  const lfe = new Float32Array(totalFrames);
+  const sl = new Float32Array(totalFrames);
+  const srOut = new Float32Array(totalFrames);
+  const stL = new Float32Array(totalFrames);
+  const stR = new Float32Array(totalFrames);
+
+  for (let pos = 0; pos < totalFrames; pos += blockSize) {
+    const n = Math.min(blockSize, totalFrames - pos);
+    upmix.processStereoBlockToSixAndDownmix(
+      inL.subarray(pos, pos + n),
+      inR.subarray(pos, pos + n),
+      fl.subarray(pos, pos + n),
+      fr.subarray(pos, pos + n),
+      c.subarray(pos, pos + n),
+      lfe.subarray(pos, pos + n),
+      sl.subarray(pos, pos + n),
+      srOut.subarray(pos, pos + n),
+      stL.subarray(pos, pos + n),
+      stR.subarray(pos, pos + n),
+      n,
+    );
+  }
+
+  const measureToneWindow = (buf: Float32Array, startSec: number, endSec: number, freqHz: number): number => {
+    const start = Math.floor(sr * startSec);
+    const end = Math.floor(sr * endSec);
+    let re = 0;
+    let im = 0;
+    const w = (2 * Math.PI * freqHz) / sr;
+    for (let i = start; i < end; i++) {
+      re += buf[i] * Math.cos(w * i);
+      im -= buf[i] * Math.sin(w * i);
+    }
+    return (2 * Math.hypot(re, im)) / (end - start);
+  };
+
+  const cVocClean = measureToneWindow(c, 0.35, 0.90, 2200);
+  const cVocHot = measureToneWindow(c, 1.35, 1.90, 2200);
+  const stVocClean = measureToneWindow(stL, 0.35, 0.90, 2200);
+  const stVocHot = measureToneWindow(stL, 1.35, 1.90, 2200);
+
+  assert.ok(
+    cVocHot / cVocClean > 0.90,
+    `Expected hot remix bass/reverb not to duck discrete Center vocal (>0.90x, got ${(cVocHot / cVocClean).toFixed(4)})`,
+  );
+  assert.ok(
+    stVocHot / stVocClean > 0.92,
+    `Expected hot remix bass/kick not to duck app preview vocal (>0.92x, got ${(stVocHot / stVocClean).toFixed(4)})`,
+  );
+});
+
 
