@@ -9,7 +9,30 @@ export const CHANNEL_VOICE_LABELS: Record<ChannelId, string> = {
   SR: 'Surround Right',
 };
 
+export const CHANNEL_VOICE_AUDIO_URLS: Record<ChannelId, string> = {
+  FL: '/assets/voice/FL.mp3',
+  C: '/assets/voice/C.mp3',
+  FR: '/assets/voice/FR.mp3',
+  LFE: '/assets/voice/LFE.mp3',
+  SL: '/assets/voice/SL.mp3',
+  SR: '/assets/voice/SR.mp3',
+};
+
 let activeSpeechToken = 0;
+let fallbackTimerId: number | null = null;
+let speakStartTimerId: number | null = null;
+
+function clearVoiceTimers(): void {
+  if (typeof window === 'undefined') return;
+  if (fallbackTimerId !== null) {
+    window.clearTimeout(fallbackTimerId);
+    fallbackTimerId = null;
+  }
+  if (speakStartTimerId !== null) {
+    window.clearTimeout(speakStartTimerId);
+    speakStartTimerId = null;
+  }
+}
 
 function pickEnglishVoice(synth: SpeechSynthesis): SpeechSynthesisVoice | null {
   const voices = synth.getVoices();
@@ -30,9 +53,13 @@ export function getChannelVoiceLabel(channelId: ChannelId): string {
 
 export function cancelChannelVoice(): void {
   activeSpeechToken += 1;
+  clearVoiceTimers();
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   try {
-    window.speechSynthesis.cancel();
+    const synth = window.speechSynthesis;
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+    }
   } catch {
     // Ignore browser speech cancel failures
   }
@@ -40,6 +67,8 @@ export function cancelChannelVoice(): void {
 
 export interface SpeakChannelOptions {
   onEnd?: () => void;
+  onFallback?: () => void;
+  fallbackTimeoutMs?: number;
   rate?: number;
   pitch?: number;
 }
@@ -47,16 +76,35 @@ export interface SpeakChannelOptions {
 /**
  * Announces the tapped 5.1 channel in English via the browser's built-in Web Speech API
  * (zero network latency, works offline across Web, Android, and Windows).
+ * Automatically invokes `onFallback` when speech synthesis is unavailable, errors,
+ * or fails to begin speaking within `fallbackTimeoutMs`.
  */
 export function speakChannelName(
   channelId: ChannelId,
   options: SpeakChannelOptions = {},
 ): boolean {
   const token = ++activeSpeechToken;
-  const finish = () => {
-    if (token === activeSpeechToken) {
-      options.onEnd?.();
+  clearVoiceTimers();
+
+  let ended = false;
+  let started = false;
+  let fellBack = false;
+
+  const triggerFallback = () => {
+    if (token !== activeSpeechToken || fellBack || started) return;
+    fellBack = true;
+    if (fallbackTimerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(fallbackTimerId);
+      fallbackTimerId = null;
     }
+    options.onFallback?.();
+  };
+
+  const finish = () => {
+    if (token !== activeSpeechToken || ended) return;
+    ended = true;
+    clearVoiceTimers();
+    options.onEnd?.();
   };
 
   if (
@@ -64,30 +112,82 @@ export function speakChannelName(
     !('speechSynthesis' in window) ||
     typeof SpeechSynthesisUtterance === 'undefined'
   ) {
+    triggerFallback();
     return false;
   }
 
   try {
     const synth = window.speechSynthesis;
-    synth.cancel();
+    const needsCancel = synth.speaking || synth.pending;
 
-    const utterance = new SpeechSynthesisUtterance(CHANNEL_VOICE_LABELS[channelId]);
-    utterance.lang = 'en-US';
-    utterance.rate = options.rate ?? 0.96;
-    utterance.pitch = options.pitch ?? 1.0;
-    utterance.volume = 1.0;
-
-    const voice = pickEnglishVoice(synth);
-    if (voice) {
-      utterance.voice = voice;
+    if (synth.paused) {
+      try {
+        synth.resume();
+      } catch {
+        // Ignore resume errors on restricted browsers
+      }
     }
 
-    utterance.onend = finish;
-    utterance.onerror = finish;
+    const timeoutMs = options.fallbackTimeoutMs ?? 1100;
+    fallbackTimerId = window.setTimeout(() => {
+      if (!started) {
+        triggerFallback();
+      }
+    }, timeoutMs);
 
-    synth.speak(utterance);
+    const startSpeaking = () => {
+      if (token !== activeSpeechToken || ended) return;
+      try {
+        if (synth.paused) {
+          synth.resume();
+        }
+        const utterance = new SpeechSynthesisUtterance(CHANNEL_VOICE_LABELS[channelId]);
+        utterance.lang = 'en-US';
+        utterance.rate = options.rate ?? 0.96;
+        utterance.pitch = options.pitch ?? 1.0;
+        utterance.volume = 1.0;
+
+        const voice = pickEnglishVoice(synth);
+        if (voice) {
+          utterance.voice = voice;
+        }
+
+        utterance.onstart = () => {
+          if (token !== activeSpeechToken) return;
+          started = true;
+          if (fallbackTimerId !== null) {
+            window.clearTimeout(fallbackTimerId);
+            fallbackTimerId = null;
+          }
+        };
+        utterance.onend = finish;
+        utterance.onerror = () => {
+          if (!started) {
+            triggerFallback();
+          } else {
+            finish();
+          }
+        };
+
+        synth.speak(utterance);
+      } catch {
+        triggerFallback();
+      }
+    };
+
+    if (needsCancel) {
+      synth.cancel();
+      speakStartTimerId = window.setTimeout(() => {
+        speakStartTimerId = null;
+        startSpeaking();
+      }, 35);
+    } else {
+      startSpeaking();
+    }
+
     return true;
   } catch {
+    triggerFallback();
     return false;
   }
 }

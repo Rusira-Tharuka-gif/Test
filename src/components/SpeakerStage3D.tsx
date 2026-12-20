@@ -1,5 +1,5 @@
 import { memo, type CSSProperties, type MutableRefObject } from 'react';
-import type { ChannelConfig, ChannelId } from '../utils/audioTypes';
+import type { ChannelConfig, ChannelId, ExportFormat } from '../utils/audioTypes';
 
 export interface SpeakerRingRefs {
   coreRing: Record<ChannelId, SVGCircleElement | null>;
@@ -19,6 +19,8 @@ interface SpeakerStage3DProps {
   selectedChannel: ChannelId;
   activeSweepChannel: ChannelId | null;
   isAudioActive?: boolean;
+  isPlaying?: boolean;
+  spatialMode?: ExportFormat;
   ringRefs: MutableRefObject<SpeakerRingRefs>;
   onSelectSpeaker: (id: ChannelId) => void;
 }
@@ -137,16 +139,158 @@ const ACTIVE_CENTER_STYLE: CSSProperties = {
   willChange: 'transform, opacity',
 };
 
+interface BackdropTitleItem {
+  id: string;
+  headlineTop?: string;
+  headline: string;
+  modelTag?: string;
+  subtitle: string;
+  textColorClass: string;
+  glowStyle: string;
+  isBrand?: boolean;
+}
+
+const STAGE_BACKDROP_ITEMS: readonly BackdropTitleItem[] = [
+  {
+    id: 'surround-ready',
+    headlineTop: '5.1 SURROUND',
+    headline: 'READY',
+    subtitle: 'DISCRETE 6-CH ENGINE',
+    textColorClass: 'text-emerald-100',
+    glowStyle:
+      'drop-shadow(0 0 12px rgba(52, 211, 153, 0.75)) drop-shadow(0 0 28px rgba(56, 189, 248, 0.45)) drop-shadow(0 2px 8px rgba(0, 0, 0, 0.9))',
+  },
+  {
+    id: 'surround-converter',
+    headlineTop: '5.1 SURROUND',
+    headline: 'CONVERTER',
+    subtitle: 'AC3 · DTS · FLAC · 8D 5.1',
+    textColorClass: 'text-sky-100',
+    glowStyle:
+      'drop-shadow(0 0 12px rgba(56, 189, 248, 0.78)) drop-shadow(0 0 28px rgba(139, 92, 246, 0.48)) drop-shadow(0 2px 8px rgba(0, 0, 0, 0.9))',
+  },
+  {
+    id: 'brand-samsung',
+    headline: 'SAMSUNG',
+    modelTag: 'HT-F453RK/XL',
+    subtitle: 'DOLBY DIGITAL 5.1 SETUP',
+    textColorClass: 'text-white',
+    glowStyle:
+      'drop-shadow(0 0 14px rgba(59, 130, 246, 0.85)) drop-shadow(0 0 32px rgba(56, 189, 248, 0.55)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.92))',
+    isBrand: true,
+  },
+  {
+    id: 'brand-sony',
+    headline: 'SONY',
+    subtitle: 'DOLBY 5.1 CINEMA AUDIO',
+    textColorClass: 'text-white',
+    glowStyle:
+      'drop-shadow(0 0 12px rgba(186, 230, 253, 0.75)) drop-shadow(0 0 26px rgba(56, 189, 248, 0.42)) drop-shadow(0 2px 8px rgba(0, 0, 0, 0.9))',
+    isBrand: true,
+  },
+  {
+    id: 'brand-yamaha',
+    headline: 'YAMAHA',
+    subtitle: 'DOLBY 5.1 AV RECEIVER',
+    textColorClass: 'text-purple-100',
+    glowStyle:
+      'drop-shadow(0 0 12px rgba(192, 132, 252, 0.8)) drop-shadow(0 0 28px rgba(251, 191, 36, 0.35)) drop-shadow(0 2px 8px rgba(0, 0, 0, 0.9))',
+    isBrand: true,
+  },
+  {
+    id: 'brand-denon',
+    headline: 'DENON',
+    subtitle: 'DOLBY 5.1 HOME THEATER',
+    textColorClass: 'text-teal-100',
+    glowStyle:
+      'drop-shadow(0 0 12px rgba(45, 212, 191, 0.8)) drop-shadow(0 0 28px rgba(16, 185, 129, 0.45)) drop-shadow(0 2px 8px rgba(0, 0, 0, 0.9))',
+    isBrand: true,
+  },
+];
+
+const PLAYING_FORMAT_LOCKUPS: Record<
+  ExportFormat,
+  {
+    prefix: string;
+    code: string;
+    brandTitle: string;
+    spec: string;
+    textColorClass: string;
+    accentColorClass: string;
+    glowStyle: string;
+    dividerClass: string;
+  }
+> = {
+  ac3: {
+    prefix: '5.1 SURROUND',
+    code: 'AC3',
+    brandTitle: 'DOLBY DIGITAL',
+    spec: '48 kHz · DISCRETE 6-CH',
+    textColorClass: 'text-sky-100',
+    accentColorClass: 'text-cyan-200',
+    dividerClass: 'via-sky-300/85',
+    glowStyle:
+      'drop-shadow(0 0 14px rgba(56, 189, 248, 0.88)) drop-shadow(0 0 34px rgba(14, 165, 233, 0.55)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.94))',
+  },
+  dts: {
+    prefix: '5.1 SURROUND',
+    code: 'DTS',
+    brandTitle: 'DIGITAL SURROUND',
+    spec: '48 kHz · COHERENT 6-CH',
+    textColorClass: 'text-emerald-100',
+    accentColorClass: 'text-teal-200',
+    dividerClass: 'via-emerald-300/85',
+    glowStyle:
+      'drop-shadow(0 0 14px rgba(52, 211, 153, 0.88)) drop-shadow(0 0 34px rgba(16, 185, 129, 0.55)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.94))',
+  },
+  '8d-51-ac3': {
+    prefix: '5.1 ROTATING 8D',
+    code: 'AC3 8D',
+    brandTitle: 'DOLBY DIGITAL',
+    spec: '360° SPEAKER ORBIT · 48 kHz',
+    textColorClass: 'text-purple-100',
+    accentColorClass: 'text-cyan-200',
+    dividerClass: 'via-violet-300/85',
+    glowStyle:
+      'drop-shadow(0 0 14px rgba(168, 85, 247, 0.88)) drop-shadow(0 0 34px rgba(56, 189, 248, 0.55)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.94))',
+  },
+  flac: {
+    prefix: '5.1 LOSSLESS',
+    code: 'FLAC',
+    brandTitle: 'MASTER AUDIO',
+    spec: '24-BIT · DISCRETE 6-CH',
+    textColorClass: 'text-teal-100',
+    accentColorClass: 'text-emerald-200',
+    dividerClass: 'via-teal-300/85',
+    glowStyle:
+      'drop-shadow(0 0 14px rgba(45, 212, 191, 0.88)) drop-shadow(0 0 34px rgba(16, 185, 129, 0.5)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.94))',
+  },
+  '8d-spatial': {
+    prefix: 'HEADPHONE 360°',
+    code: '8D AUDIO',
+    brandTitle: 'BINAURAL SPACE',
+    spec: 'HRTF SPATIAL ORBIT',
+    textColorClass: 'text-amber-100',
+    accentColorClass: 'text-purple-200',
+    dividerClass: 'via-amber-300/85',
+    glowStyle:
+      'drop-shadow(0 0 14px rgba(251, 191, 36, 0.85)) drop-shadow(0 0 34px rgba(168, 85, 247, 0.5)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.94))',
+  },
+};
+
 export const SpeakerStage3D = memo(function SpeakerStage3D({
   channels,
   effectiveGains,
   selectedChannel,
   activeSweepChannel,
   isAudioActive = false,
+  isPlaying = false,
+  spatialMode = 'ac3',
   ringRefs,
   onSelectSpeaker,
 }: SpeakerStage3DProps) {
   const GPU_CENTER_STYLE = isAudioActive ? ACTIVE_CENTER_STYLE : STATIC_CENTER_STYLE;
+  const activeFormatLockup = PLAYING_FORMAT_LOCKUPS[spatialMode] ?? PLAYING_FORMAT_LOCKUPS.ac3;
   const byId = Object.fromEntries(channels.map((ch) => [ch.id, ch])) as Record<
     ChannelId,
     ChannelConfig
@@ -159,10 +303,11 @@ export const SpeakerStage3D = memo(function SpeakerStage3D({
       style={{ contain: 'layout paint', transform: 'translate3d(0, 0, 0)' }}
       data-testid="speaker-stage-3d"
     >
+      {/* LAYER 1 (z-0): Deep Moonlit Forest Sky, Trees, Fireflies & Stone Pedestal */}
       <svg
         viewBox="0 0 800 420"
         preserveAspectRatio="xMidYMid meet"
-        className="w-full h-full block"
+        className="absolute inset-0 z-0 w-full h-full block pointer-events-none"
         aria-hidden="true"
       >
         <defs>
@@ -439,7 +584,133 @@ export const SpeakerStage3D = memo(function SpeakerStage3D({
           <path d="M0,360 C46,354 88,376 116,420 L0,420 Z" fill="#020a07" />
           <path d="M800,360 C754,354 712,376 684,420 L800,420 Z" fill="#020a07" />
         </g>
+      </svg>
 
+      {/* LAYER 2 (z-10): High-Contrast Showroom Backdrop, Horizon Sweep & Marquee / Active Format Lockup BEHIND Speakers */}
+      <div
+        aria-hidden="true"
+        data-testid="stage-backdrop-marquee"
+        data-backdrop-mode={isPlaying ? 'playing-format' : 'idle-marquee'}
+        data-active-format={spatialMode}
+        className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
+      >
+        {/* Accent #1: Dark translucent spotlight backdrop behind center arch so text pops clearly */}
+        <div
+          className="absolute left-[44.25%] top-[36%] -translate-x-1/2 -translate-y-1/2 w-[50%] h-[60%] rounded-full transition-opacity duration-500"
+          style={{
+            background: isPlaying
+              ? 'radial-gradient(ellipse at center, rgba(2, 10, 18, 0.74) 0%, rgba(4, 18, 24, 0.42) 50%, rgba(2, 12, 14, 0) 80%)'
+              : 'radial-gradient(ellipse at center, rgba(2, 10, 16, 0.62) 0%, rgba(4, 18, 22, 0.34) 48%, rgba(2, 12, 14, 0) 78%)',
+          }}
+        />
+
+        {/* Accent #2: Subtle luminous stage horizon line & traveling shimmer beam behind Center/DVD deck */}
+        <div className="absolute left-[10%] right-[10%] top-[69.5%] h-[1.5px] overflow-hidden rounded-full bg-gradient-to-r from-transparent via-cyan-300/45 to-transparent">
+          {!isPlaying && (
+            <div className="animate-stage-horizon-sweep w-[34%] h-full bg-gradient-to-r from-transparent via-emerald-200/90 to-transparent shadow-[0_0_10px_rgba(56,189,248,0.85)]" />
+          )}
+        </div>
+
+        {/* Accent #3: Permanently readable etched setup model header centered over the moonlit arch */}
+        <div className="absolute left-[44.25%] top-[4.8%] -translate-x-1/2 flex flex-col items-center whitespace-nowrap">
+          <span
+            className="font-mono font-semibold uppercase text-[clamp(0.36rem,0.86vw,0.62rem)] tracking-[0.22em] text-cyan-200/90"
+            style={{ textShadow: '0 0 12px rgba(56, 189, 248, 0.65), 0 1px 6px rgba(0, 0, 0, 0.95)' }}
+          >
+            SAMSUNG HT-F453RK/XL · 5.1
+          </span>
+          <span className="mt-0.5 w-20 sm:w-28 h-[1px] bg-gradient-to-r from-transparent via-emerald-300/65 to-transparent" />
+        </div>
+
+        {/* Centered zero-clip band between FL & FR tallboy towers */}
+        <div className="stage-marquee-mask absolute inset-x-0 top-[11%] bottom-[37%]">
+          {isPlaying ? (
+            <div
+              key={`format-lockup-${spatialMode}`}
+              data-testid="stage-playing-format"
+              className="animate-stage-format-settle absolute left-[44.25%] inset-y-0 w-[34%] flex flex-col items-center justify-center text-center"
+            >
+              <span
+                className={`font-mono font-semibold uppercase leading-none select-none whitespace-nowrap text-[clamp(0.34rem,0.78vw,0.58rem)] tracking-[0.22em] mb-1 ${activeFormatLockup.accentColorClass}`}
+                style={{ textShadow: '0 1px 6px rgba(0, 0, 0, 0.95)' }}
+              >
+                {activeFormatLockup.prefix}
+              </span>
+              <span
+                className={`font-display font-extrabold uppercase leading-none select-none whitespace-nowrap text-[clamp(0.95rem,2.75vw,2.15rem)] tracking-[0.14em] ${activeFormatLockup.textColorClass}`}
+                style={{ filter: activeFormatLockup.glowStyle }}
+              >
+                {activeFormatLockup.code}
+              </span>
+              <span
+                className={`mt-1 sm:mt-1.5 font-display font-bold uppercase leading-none select-none whitespace-nowrap text-[clamp(0.42rem,1.08vw,0.82rem)] tracking-[0.16em] ${activeFormatLockup.accentColorClass}`}
+                style={{ filter: activeFormatLockup.glowStyle }}
+              >
+                {activeFormatLockup.brandTitle}
+              </span>
+              <span
+                className={`mt-1.5 w-14 sm:w-20 h-[1px] bg-gradient-to-r from-transparent ${activeFormatLockup.dividerClass} to-transparent`}
+              />
+              <span
+                className="mt-1 font-mono font-semibold uppercase select-none whitespace-nowrap text-[clamp(0.28rem,0.64vw,0.5rem)] tracking-[0.11em] sm:tracking-[0.16em] text-emerald-100/90"
+                style={{ textShadow: '0 1px 5px rgba(0, 0, 0, 0.95)' }}
+              >
+                {activeFormatLockup.spec}
+              </span>
+            </div>
+          ) : (
+            STAGE_BACKDROP_ITEMS.map((item, idx) => (
+              <div
+                key={item.id}
+                data-marquee-primary={idx === 0 ? 'true' : undefined}
+                className="animate-stage-marquee absolute left-[44.25%] inset-y-0 w-[34%] flex flex-col items-center justify-center text-center"
+                style={{ animationDelay: `${idx * 3.2}s` }}
+              >
+                {item.headlineTop && (
+                  <span
+                    className={`font-display font-bold uppercase leading-none select-none whitespace-nowrap text-[clamp(0.5rem,1.25vw,0.92rem)] tracking-[0.18em] mb-0.5 sm:mb-1 ${item.textColorClass}`}
+                    style={{ filter: item.glowStyle }}
+                  >
+                    {item.headlineTop}
+                  </span>
+                )}
+                <span
+                  className={`font-display font-extrabold uppercase leading-none select-none whitespace-nowrap ${item.textColorClass} ${
+                    item.isBrand
+                      ? 'text-[clamp(0.9rem,2.6vw,1.95rem)] tracking-[0.18em]'
+                      : 'text-[clamp(0.72rem,2.05vw,1.5rem)] tracking-[0.13em]'
+                  }`}
+                  style={{ filter: item.glowStyle }}
+                >
+                  {item.headline}
+                </span>
+                {item.modelTag && (
+                  <span
+                    className="mt-0.5 sm:mt-1 font-mono font-bold uppercase leading-none select-none whitespace-nowrap text-[clamp(0.42rem,1.02vw,0.74rem)] tracking-[0.16em] text-sky-200"
+                    style={{ textShadow: '0 0 10px rgba(56, 189, 248, 0.78), 0 1px 6px rgba(0, 0, 0, 0.95)' }}
+                  >
+                    {item.modelTag}
+                  </span>
+                )}
+                <span
+                  className="mt-1 sm:mt-1.5 font-mono font-semibold uppercase select-none whitespace-nowrap text-[clamp(0.28rem,0.68vw,0.52rem)] tracking-[0.11em] sm:tracking-[0.18em] text-emerald-100/90"
+                  style={{ textShadow: '0 1px 5px rgba(0, 0, 0, 0.95)' }}
+                >
+                  {item.subtitle}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* LAYER 3 (z-20): Interactive Samsung 5.1 Speakers & Ivy Subwoofer in FRONT of Marquee */}
+      <svg
+        viewBox="0 0 800 420"
+        preserveAspectRatio="xMidYMid meet"
+        className="absolute inset-0 z-20 w-full h-full block pointer-events-none"
+        aria-hidden="true"
+      >
         {/* Ground Contact Shadows */}
         <ellipse cx="70" cy="316" rx="30" ry="5" fill="rgba(0,0,0,0.72)" />
         <ellipse cx="179" cy="318" rx="40" ry="6.5" fill="rgba(0,0,0,0.78)" />
@@ -1056,7 +1327,7 @@ export const SpeakerStage3D = memo(function SpeakerStage3D({
               width: `${anchor.hitWidthPct}%`,
               height: `${anchor.hitHeightPct}%`,
             }}
-            className="absolute rounded-lg cursor-pointer bg-transparent transition-colors duration-150 hover:bg-cyan-400/[0.06] active:bg-cyan-400/[0.12] focus-visible:outline-2 focus-visible:outline-sky-300"
+            className="absolute z-30 rounded-lg cursor-pointer bg-transparent transition-colors duration-150 hover:bg-cyan-400/[0.06] active:bg-cyan-400/[0.12] focus-visible:outline-2 focus-visible:outline-sky-300"
           />
         );
       })}

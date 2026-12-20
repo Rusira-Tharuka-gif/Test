@@ -1075,3 +1075,48 @@ test('Streaming51Rotating8D orbits clockwise C -> FR -> SR -> SL -> FL with stea
     assert.equal(d2Spikes, 0, `Expected zero crackle spikes in 5.1 8D ch ${ch}, got ${d2Spikes}`);
   }
 });
+
+test('realistic stereo song with alternating wide/narrow accompaniment keeps Center channel steady without pumping', () => {
+  const sr = 48000;
+  const totalSec = 3.0;
+  const totalFrames = sr * totalSec;
+  const left = new Float32Array(totalFrames);
+  const right = new Float32Array(totalFrames);
+
+  // Continuous centered vocal + kick, while stereo accompaniment alternates between narrow and wide every 0.25s
+  for (let i = 0; i < totalFrames; i++) {
+    const t = i / sr;
+    const vocal = 0.34 * Math.sin(2 * Math.PI * 520 * t) + 0.14 * Math.sin(2 * Math.PI * 1560 * t);
+    const kick = 0.18 * Math.sin(2 * Math.PI * 105 * t);
+    const isWide = Math.floor(t / 0.25) % 2 === 1;
+    const wideAmp = isWide ? 0.26 : 0.06;
+    const side = wideAmp * Math.sin(2 * Math.PI * 980 * t);
+    left[i] = vocal + kick + side;
+    right[i] = vocal + kick - side;
+  }
+
+  const gains = computeEffectiveChannelGains(INITIAL_CHANNELS);
+  const upmix = new StreamingMatrixUpmix51(gains, 'cinema-pro', sr);
+  const wav = upmix.processRangeToWavBytes(left, right, 0, totalFrames, sr, new Float64Array(6), false);
+  const dec = decodePcmWavToChannels(wav);
+  const cArr = dec.channels[2];
+
+  const winFrames = Math.round(sr * 0.25);
+  const winRms: number[] = [];
+  // Skip first 0.25s warm-up window
+  for (let start = winFrames; start + winFrames <= totalFrames; start += winFrames) {
+    let sumSq = 0;
+    for (let i = start; i < start + winFrames; i++) {
+      sumSq += cArr[i] * cArr[i];
+    }
+    winRms.push(Math.sqrt(sumSq / winFrames));
+  }
+
+  const minRms = Math.min(...winRms);
+  const maxRms = Math.max(...winRms);
+  assert.ok(minRms > 0.18, `Expected steady strong Center RMS across all windows (> 0.18, got ${minRms.toFixed(3)})`);
+  assert.ok(
+    maxRms / minRms < 1.20,
+    `Expected minimal Center volume pumping (ratio < 1.20, got ${(maxRms / minRms).toFixed(3)}: ${winRms.map((v) => v.toFixed(3)).join(', ')})`,
+  );
+});

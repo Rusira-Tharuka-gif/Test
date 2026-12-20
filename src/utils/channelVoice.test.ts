@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
+  CHANNEL_VOICE_AUDIO_URLS,
   CHANNEL_VOICE_LABELS,
   cancelChannelVoice,
   getChannelVoiceLabel,
@@ -17,7 +20,27 @@ test('CHANNEL_VOICE_LABELS maps every 5.1 channel to its spoken English announce
   assert.equal(Object.keys(CHANNEL_VOICE_LABELS).length, 6);
 });
 
-test('speakChannelName and cancelChannelVoice degrade safely without browser speechSynthesis', () => {
-  assert.equal(speakChannelName('C'), false);
+test('CHANNEL_VOICE_AUDIO_URLS points to valid bundled spoken voice clips for all 6 channels', () => {
+  const channels = ['FL', 'C', 'FR', 'LFE', 'SL', 'SR'] as const;
+  for (const ch of channels) {
+    const url = CHANNEL_VOICE_AUDIO_URLS[ch];
+    assert.ok(url.startsWith('/assets/voice/'));
+    const diskPath = path.join(process.cwd(), 'public', url.replace(/^\/+/, ''));
+    assert.ok(fs.existsSync(diskPath), `Missing voice clip: ${diskPath}`);
+    assert.ok(fs.statSync(diskPath).size > 4000, `Voice clip too small: ${diskPath}`);
+  }
+});
+
+test('speakChannelName and cancelChannelVoice degrade safely and invoke onFallback without browser speechSynthesis', () => {
+  let fallbackCalls = 0;
+  assert.equal(
+    speakChannelName('C', {
+      onFallback: () => {
+        fallbackCalls += 1;
+      },
+    }),
+    false,
+  );
+  assert.equal(fallbackCalls, 1);
   assert.doesNotThrow(() => cancelChannelVoice());
 });

@@ -310,7 +310,7 @@ export function AcousticStageMonitor({
 
         const meterEl = meterRefs.current[ch.id];
         if (meterEl) {
-          const meterScale = isInactive || muted ? 0 : Math.min(1, responsiveE);
+          const meterScale = isInactive || muted ? 0 : Math.min(0.96, activeE);
           meterEl.style.transform = `scaleX(${meterScale.toFixed(3)})`;
         }
 
@@ -528,12 +528,12 @@ export function AcousticStageMonitor({
             : 'hardware-badge text-sky-300';
 
     const meterGradientClass = isLfe
-      ? 'bg-indigo-400'
+      ? 'bg-gradient-to-r from-indigo-500 via-indigo-400 to-violet-300'
       : isCenter
-        ? 'bg-amber-400'
+        ? 'bg-gradient-to-r from-amber-600 via-amber-400 to-yellow-200'
         : isSurround
-          ? 'bg-purple-400'
-          : 'bg-sky-400';
+          ? 'bg-gradient-to-r from-purple-600 via-purple-400 to-fuchsia-300'
+          : 'bg-gradient-to-r from-sky-600 via-sky-400 to-cyan-200';
 
     const sliderToneClass = isLfe
       ? 'studio-slider-lfe'
@@ -644,7 +644,7 @@ export function AcousticStageMonitor({
 
         {/* GPU-Composited Signal Level Meter */}
         <div
-          className="w-full h-1.5 rounded-full bg-[#07090E] overflow-hidden"
+          className="relative w-full h-2 rounded-full bg-[#07090E] overflow-hidden border border-white/[0.06]"
           aria-hidden="true"
           data-testid={`channel-meter-${ch.id}`}
         >
@@ -654,6 +654,14 @@ export function AcousticStageMonitor({
             }}
             className={`w-full h-full rounded-full origin-left will-change-transform ${meterGradientClass}`}
             style={{ transform: 'scaleX(0)' }}
+          />
+          {/* Subtle hardware PPM tick overlay */}
+          <div
+            className="pointer-events-none absolute inset-0 opacity-45"
+            style={{
+              backgroundImage:
+                'repeating-linear-gradient(90deg, transparent 0px, transparent 10px, rgba(7, 9, 14, 0.85) 10px, rgba(7, 9, 14, 0.85) 12px)',
+            }}
           />
         </div>
 
@@ -790,6 +798,8 @@ export function AcousticStageMonitor({
             activityMode === 'converting' ||
             activityMode === 'sweeping'
           }
+          isPlaying={activityMode === 'playing'}
+          spatialMode={spatialMode}
           ringRefs={ringRefs}
           onSelectSpeaker={handleSelectSpeaker}
         />

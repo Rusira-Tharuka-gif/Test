@@ -358,6 +358,8 @@ export function ConverterStudio({
       toneTimerRef.current = null;
     }
 
+    cancelChannelVoice();
+    playerRef.current?.unlockAudioContext();
     setActiveSweepChannel(id);
     const clearGlow = () => {
       if (toneTimerRef.current !== null) {
@@ -367,13 +369,30 @@ export function ConverterStudio({
       setActiveSweepChannel((curr) => (curr === id ? null : curr));
     };
 
-    const spoke = speakChannelName(id, {
-      onEnd: () => {
-        toneTimerRef.current = window.setTimeout(clearGlow, 140);
-      },
-    });
-    // Fallback timer guarantees the glow clears cleanly even if speech events are suppressed
-    toneTimerRef.current = window.setTimeout(clearGlow, spoke ? 1800 : 850);
+    const runSpeechFallback = () => {
+      const spoke = speakChannelName(id, {
+        onEnd: () => {
+          toneTimerRef.current = window.setTimeout(clearGlow, 140);
+        },
+        onFallback: () => {
+          void playerRef.current?.playChannelCalibrationTone(id);
+          toneTimerRef.current = window.setTimeout(clearGlow, 650);
+        },
+      });
+      toneTimerRef.current = window.setTimeout(clearGlow, spoke ? 2200 : 850);
+    };
+
+    if (playerRef.current) {
+      void playerRef.current.playChannelCalibrationVoice(id, {
+        onEnd: () => {
+          toneTimerRef.current = window.setTimeout(clearGlow, 140);
+        },
+        onFallback: runSpeechFallback,
+      });
+      toneTimerRef.current = window.setTimeout(clearGlow, 2400);
+    } else {
+      runSpeechFallback();
+    }
   };
 
   const handleRunSweep = () => {
@@ -381,6 +400,7 @@ export function ConverterStudio({
       window.clearTimeout(sweepTimerRef.current);
       sweepTimerRef.current = null;
       cancelChannelVoice();
+      playerRef.current?.stopCalibrationAudio();
       setActiveSweepChannel(null);
       return;
     }
@@ -389,6 +409,8 @@ export function ConverterStudio({
       toneTimerRef.current = null;
     }
 
+    cancelChannelVoice();
+    playerRef.current?.unlockAudioContext();
     const order: ChannelId[] = ['FL', 'C', 'FR', 'SR', 'SL', 'LFE'];
     let idx = 0;
 
@@ -417,10 +439,26 @@ export function ConverterStudio({
         scheduleNext(delayMs);
       };
 
-      const spoke = speakChannelName(chId, {
-        onEnd: () => advanceOnce(280),
-      });
-      scheduleNext(spoke ? 2200 : 900);
+      const runSpeechFallback = () => {
+        const spoke = speakChannelName(chId, {
+          onEnd: () => advanceOnce(280),
+          onFallback: () => {
+            void playerRef.current?.playChannelCalibrationTone(chId);
+            advanceOnce(860);
+          },
+        });
+        scheduleNext(spoke ? 2400 : 900);
+      };
+
+      if (playerRef.current) {
+        void playerRef.current.playChannelCalibrationVoice(chId, {
+          onEnd: () => advanceOnce(280),
+          onFallback: runSpeechFallback,
+        });
+        scheduleNext(2600);
+      } else {
+        runSpeechFallback();
+      }
     };
 
     step();

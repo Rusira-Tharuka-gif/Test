@@ -8,6 +8,7 @@ import {
   wrapAzimuth180,
   wrapAzimuth360,
 } from './channelMath';
+import { CHANNEL_VOICE_AUDIO_URLS } from './channelVoice';
 import { extractLogFrequencyBands, STUDIO_BAND_COUNT } from './waveMath';
 
 export type ChannelLevels = Record<ChannelId, number> & {
@@ -119,6 +120,12 @@ export class StageAudioPlayer {
   private onTimeCallback?: (currentSec: number, playing: boolean) => void;
   private onOrbitAngleCallback?: (angleDeg: number) => void;
   private onLoadStateCallback?: (loading: boolean, statusText?: string) => void;
+
+  // Spoken English calibration voice cache & active playback tracking
+  private voiceBuffers: Partial<Record<ChannelId, AudioBuffer>> = {};
+  private voiceLoadPromises: Partial<Record<ChannelId, Promise<AudioBuffer | null>>> = {};
+  private calibrationToken = 0;
+  private calibrationStopFn: (() => void) | null = null;
 
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
@@ -1182,7 +1189,7 @@ export class StageAudioPlayer {
     }
   }
 
-  private computeRms(analyser: AnalyserNode | null, data: Uint8Array<ArrayBuffer>, boost = 3.6): number {
+  private computeRms(analyser: AnalyserNode | null, data: Uint8Array<ArrayBuffer>, boost = 2.6): number {
     if (!analyser) return 0;
     analyser.getByteTimeDomainData(data);
     let sumSq = 0;
@@ -1199,9 +1206,10 @@ export class StageAudioPlayer {
     }
     if (count === 0) return 0;
     const rms = Math.sqrt(sumSq / count);
-    const rawLevel = (rms * 0.72 + maxAbs * 0.28) * boost;
+    const rawLevel = (rms * 0.78 + maxAbs * 0.22) * boost;
     if (rawLevel <= 0.004) return 0;
-    return Math.min(0.98, Math.pow(Math.min(1.35, rawLevel), 0.72) * 0.88);
+    // Smooth soft-knee meter ballistics: normal songs sit 30%–82%, loud peaks kiss ~94% without pinning solid
+    return Math.min(0.95, rawLevel / (1 + rawLevel * 0.36));
   }
 
   private computeSubBassSpectrum(
@@ -1219,8 +1227,9 @@ export class StageAudioPlayer {
     }
     const avg = sum / 5;
     const blended = (peak * 0.62 + avg * 0.38) / 255;
-    const gated = Math.max(0, (blended - 0.04) / 0.96);
-    return Math.min(0.98, Math.pow(Math.min(1.25, gated * 1.48), 0.78));
+    const gated = Math.max(0, (blended - 0.05) / 0.95);
+    const scaled = gated * 1.18;
+    return Math.min(0.94, scaled / (1 + scaled * 0.4));
   }
 
   private startMeterLoop() {
@@ -1249,12 +1258,12 @@ export class StageAudioPlayer {
       if (frameNowMs - lastPollMs >= 20) {
         lastPollMs = frameNowMs;
 
-        const rmsL = this.computeRms(this.leftAnalyser, this.bufL, 4.6);
-        const rmsR = this.computeRms(this.rightAnalyser, this.bufR, 4.6);
-        const rmsCenter = this.computeRms(this.centerAnalyser, this.bufCenter, 4.8);
-        const rmsSL = this.computeRms(this.slAnalyser, this.bufSL, 6.2);
-        const rmsSR = this.computeRms(this.srAnalyser, this.bufSR, 6.2);
-        const rmsLow = this.computeRms(this.lowAnalyser, this.bufLowTime, 3.4);
+        const rmsL = this.computeRms(this.leftAnalyser, this.bufL, 2.55);
+        const rmsR = this.computeRms(this.rightAnalyser, this.bufR, 2.55);
+        const rmsCenter = this.computeRms(this.centerAnalyser, this.bufCenter, 2.65);
+        const rmsSL = this.computeRms(this.slAnalyser, this.bufSL, 3.45);
+        const rmsSR = this.computeRms(this.srAnalyser, this.bufSR, 3.45);
+        const rmsLow = this.computeRms(this.lowAnalyser, this.bufLowTime, 2.25);
         const subSpec = this.computeSubBassSpectrum(this.lowAnalyser, this.bufLowFreq);
 
         const gains = computeEffectiveChannelGains(this.channels);
@@ -1378,6 +1387,251 @@ export class StageAudioPlayer {
     this.rafId = requestAnimationFrame(tick);
   }
 
+  unlockAudioContext() {
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      this.preloadChannelVoices();
+    } catch {
+      // Ignore unlock failures on headless environments
+    }
+  }
+
+  private async loadChannelVoiceBuffer(channelId: ChannelId, ctx: AudioContext): Promise<AudioBuffer | null> {
+    const cached = this.voiceBuffers[channelId];
+    if (cached) return cached;
+
+    const pending = this.voiceLoadPromises[channelId];
+    if (pending) return pending;
+
+    const url = CHANNEL_VOICE_AUDIO_URLS[channelId];
+    const task = fetch(url)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((bytes) => ctx.decodeAudioData(bytes))
+      .then((decoded) => {
+        this.voiceBuffers[channelId] = decoded;
+        return decoded;
+      })
+      .catch(() => null)
+      .finally(() => {
+        delete this.voiceLoadPromises[channelId];
+      });
+
+    this.voiceLoadPromises[channelId] = task;
+    return task;
+  }
+
+  preloadChannelVoices() {
+    try {
+      const ctx = this.ensureContext();
+      const ids: ChannelId[] = ['FL', 'C', 'FR', 'SR', 'SL', 'LFE'];
+      for (const id of ids) {
+        if (!this.voiceBuffers[id] && !this.voiceLoadPromises[id]) {
+          void this.loadChannelVoiceBuffer(id, ctx);
+        }
+      }
+    } catch {
+      // Ignore preload errors on restricted environments
+    }
+  }
+
+  stopCalibrationAudio() {
+    this.calibrationToken += 1;
+    if (this.calibrationStopFn) {
+      try {
+        this.calibrationStopFn();
+      } catch {
+        // Ignore stop cleanup errors
+      }
+      this.calibrationStopFn = null;
+    }
+  }
+
+  async playChannelCalibrationVoice(
+    channelId: ChannelId,
+    options: { onEnd?: () => void; onFallback?: () => void } = {},
+  ): Promise<boolean> {
+    this.stopCalibrationAudio();
+    const token = this.calibrationToken;
+
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+    } catch {
+      if (token === this.calibrationToken) {
+        options.onFallback?.();
+      }
+      return false;
+    }
+
+    if (token !== this.calibrationToken) return false;
+    this.preloadChannelVoices();
+
+    const buffer = await this.loadChannelVoiceBuffer(channelId, ctx);
+    if (token !== this.calibrationToken) return false;
+    if (!buffer) {
+      options.onFallback?.();
+      return false;
+    }
+
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+
+    const voiceGain = ctx.createGain();
+    const chGains = computeEffectiveChannelGains(this.channels);
+    const activeScale = chGains[channelId] > 0.05 ? chGains[channelId] : 1.0;
+    const gainLevel = Math.min(1.25, Math.max(0.85, 1.05 * activeScale));
+    voiceGain.gain.setValueAtTime(gainLevel, now);
+    src.connect(voiceGain);
+
+    const cleanupNodes: AudioNode[] = [src, voiceGain];
+    let lfeOsc: OscillatorNode | null = null;
+
+    const maxDestCh = ctx.destination.maxChannelCount || 2;
+    if (maxDestCh >= 6) {
+      try {
+        ctx.destination.channelCount = 6;
+        ctx.destination.channelCountMode = 'explicit';
+        ctx.destination.channelInterpretation = 'discrete';
+      } catch {
+        // Safe fallback on mobile browsers
+      }
+      const merger = ctx.createChannelMerger(6);
+      try {
+        merger.channelCount = 6;
+        merger.channelCountMode = 'explicit';
+        merger.channelInterpretation = 'discrete';
+      } catch {
+        // Safe fallback
+      }
+      cleanupNodes.push(merger);
+
+      if (channelId === 'LFE') {
+        // Hardware 5.1 AVRs low-pass LFE around 120 Hz: announce clearly via Center while pulsing 62 Hz sub-bass into LFE!
+        const lfeSpeakGain = ctx.createGain();
+        lfeSpeakGain.gain.setValueAtTime(0.88, now);
+        voiceGain.connect(lfeSpeakGain);
+        lfeSpeakGain.connect(merger, 0, DISCRETE_51_CHANNEL_INDEX.C);
+
+        lfeOsc = ctx.createOscillator();
+        const lfeOscGain = ctx.createGain();
+        lfeOsc.type = 'sine';
+        lfeOsc.frequency.setValueAtTime(62, now);
+        lfeOscGain.gain.setValueAtTime(0.0001, now);
+        lfeOscGain.gain.exponentialRampToValueAtTime(0.38, now + 0.05);
+        lfeOscGain.gain.setValueAtTime(0.32, now + 0.45);
+        lfeOscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.78);
+        lfeOsc.connect(lfeOscGain);
+        lfeOscGain.connect(merger, 0, DISCRETE_51_CHANNEL_INDEX.LFE);
+        cleanupNodes.push(lfeSpeakGain, lfeOsc, lfeOscGain);
+        lfeOsc.start(now);
+        lfeOsc.stop(now + 0.8);
+      } else {
+        voiceGain.connect(merger, 0, DISCRETE_51_CHANNEL_INDEX[channelId]);
+      }
+
+      merger.connect(ctx.destination);
+    } else {
+      const panMap: Record<ChannelId, number> = {
+        FL: -0.88,
+        C: 0,
+        FR: 0.88,
+        LFE: 0,
+        SL: -1.0,
+        SR: 1.0,
+      };
+      const panner = ctx.createStereoPanner();
+      panner.pan.setValueAtTime(panMap[channelId], now);
+      voiceGain.connect(panner);
+      panner.connect(ctx.destination);
+      cleanupNodes.push(panner);
+
+      // Subtle surround spatial cue so SL/SR sound unmistakably spacious vs FL/FR on stereo speakers
+      if (channelId === 'SL' || channelId === 'SR') {
+        const cueDelay = ctx.createDelay(0.05);
+        cueDelay.delayTime.setValueAtTime(0.016, now);
+        const cueGain = ctx.createGain();
+        cueGain.gain.setValueAtTime(0.16, now);
+        const cuePan = ctx.createStereoPanner();
+        cuePan.pan.setValueAtTime(channelId === 'SL' ? 0.55 : -0.55, now);
+        voiceGain.connect(cueDelay);
+        cueDelay.connect(cueGain);
+        cueGain.connect(cuePan);
+        cuePan.connect(ctx.destination);
+        cleanupNodes.push(cueDelay, cueGain, cuePan);
+      }
+
+      // Warm sub-bass pulse underneath "Subwoofer" announcement
+      if (channelId === 'LFE') {
+        lfeOsc = ctx.createOscillator();
+        const lfeOscGain = ctx.createGain();
+        lfeOsc.type = 'sine';
+        lfeOsc.frequency.setValueAtTime(62, now);
+        lfeOscGain.gain.setValueAtTime(0.0001, now);
+        lfeOscGain.gain.exponentialRampToValueAtTime(0.28, now + 0.05);
+        lfeOscGain.gain.setValueAtTime(0.22, now + 0.45);
+        lfeOscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.78);
+        lfeOsc.connect(lfeOscGain);
+        lfeOscGain.connect(ctx.destination);
+        cleanupNodes.push(lfeOsc, lfeOscGain);
+        lfeOsc.start(now);
+        lfeOsc.stop(now + 0.8);
+      }
+    }
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (this.calibrationStopFn === stopAndCleanup) {
+        this.calibrationStopFn = null;
+      }
+      for (const node of cleanupNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      }
+    };
+
+    const stopAndCleanup = () => {
+      try {
+        src.stop();
+      } catch {
+        // Ignore already-stopped source
+      }
+      if (lfeOsc) {
+        try {
+          lfeOsc.stop();
+        } catch {
+          // Ignore already-stopped oscillator
+        }
+      }
+      cleanup();
+    };
+
+    this.calibrationStopFn = stopAndCleanup;
+    src.onended = () => {
+      cleanup();
+      if (token === this.calibrationToken) {
+        options.onEnd?.();
+      }
+    };
+
+    src.start(now);
+    return true;
+  }
+
   async playChannelCalibrationTone(channelId: ChannelId) {
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
@@ -1391,30 +1645,33 @@ export class StageAudioPlayer {
     const freqMap: Record<ChannelId, number> = {
       FL: 440,
       C: 523.25,
-      FR: 440,
-      LFE: 65,
+      FR: 659.25,
+      LFE: 82,
       SL: 349.23,
-      SR: 349.23,
+      SR: 392.0,
     };
 
     const panMap: Record<ChannelId, number> = {
-      FL: -0.8,
+      FL: -0.82,
       C: 0,
-      FR: 0.8,
+      FR: 0.82,
       LFE: 0,
-      SL: -0.95,
-      SR: 0.95,
+      SL: -0.96,
+      SR: 0.96,
     };
 
     osc.type = channelId === 'LFE' ? 'sine' : 'triangle';
     osc.frequency.setValueAtTime(freqMap[channelId], now);
 
     const chGains = computeEffectiveChannelGains(this.channels);
-    const targetGain = Math.min(0.32, 0.16 * chGains[channelId]);
+    const activeScale = chGains[channelId] > 0.05 ? chGains[channelId] : 1.0;
+    const baseLevel = channelId === 'LFE' ? 0.34 : 0.22;
+    const targetGain = Math.min(0.38, Math.max(0.18, baseLevel * activeScale));
 
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(Math.max(0.001, targetGain), now + 0.04);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+    gain.gain.exponentialRampToValueAtTime(targetGain, now + 0.045);
+    gain.gain.setValueAtTime(targetGain * 0.88, now + 0.34);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
 
     osc.connect(gain);
 
@@ -1458,10 +1715,11 @@ export class StageAudioPlayer {
     };
 
     osc.start(now);
-    osc.stop(now + 0.38);
+    osc.stop(now + 0.54);
   }
 
   dispose() {
+    this.stopCalibrationAudio();
     this.stop();
     this.tearDownSpatialGraph();
     if (this.deviceChangeBound && typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener) {

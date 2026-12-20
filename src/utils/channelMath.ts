@@ -1074,6 +1074,8 @@ export class StreamingMatrixUpmix51 {
   private readonly pwrAlpha: number;
   private readonly corrAttackAlpha: number;
   private readonly corrReleaseAlpha: number;
+  private readonly centerAttackAlpha: number;
+  private readonly centerReleaseAlpha: number;
   private pwrL = 0;
   private pwrR = 0;
   private pwrCross = 0;
@@ -1160,10 +1162,12 @@ export class StreamingMatrixUpmix51 {
     const rcEchoDamp = 1 / (2 * Math.PI * 2600);
     this.alphaEchoDamp = dt / (rcEchoDamp + dt);
 
-    this.pwrSmooth = Math.exp(-1 / (sampleRate * 0.028));
+    this.pwrSmooth = Math.exp(-1 / (sampleRate * 0.036));
     this.pwrAlpha = 1 - this.pwrSmooth;
-    this.corrAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.002));
-    this.corrReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.045));
+    this.corrAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.008));
+    this.corrReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.080));
+    this.centerAttackAlpha = 1 - Math.exp(-1 / (sampleRate * 0.012));
+    this.centerReleaseAlpha = 1 - Math.exp(-1 / (sampleRate * 0.320));
 
     this.tapDiffSL = Math.max(2, Math.round(sampleRate * 0.026));
     this.tapDiffSR = Math.max(2, Math.round(sampleRate * 0.031));
@@ -1319,6 +1323,8 @@ export class StreamingMatrixUpmix51 {
     const pa = this.pwrAlpha;
     const cAtk = this.corrAttackAlpha;
     const cRel = this.corrReleaseAlpha;
+    const ctrAtk = this.centerAttackAlpha;
+    const ctrRel = this.centerReleaseAlpha;
     let pwrL = this.pwrL;
     let pwrR = this.pwrR;
     let pwrCross = this.pwrCross;
@@ -1423,7 +1429,7 @@ export class StreamingMatrixUpmix51 {
       const pwrM = 0.25 * (pwrL + pwrR + twoCross);
       const pwrS = 0.25 * (pwrL + pwrR - twoCross);
 
-      const wasSilent = vPwrL + vPwrR < 1e-6;
+      const wasSilent = vPwrL + vPwrR < 1e-7;
       vPwrL = vPwrL * ps + lVocal * lVocal * pa;
       vPwrR = vPwrR * ps + rVocal * rVocal * pa;
       vPwrM = vPwrM * ps + vMid * vMid * pa;
@@ -1433,28 +1439,25 @@ export class StreamingMatrixUpmix51 {
       const vTotalPwr = vPwrL + vPwrR + 1e-10;
       const rawVCorr = (2 * vPwrCross) / vTotalPwr;
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
-      const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-10);
 
       let targetVocalCorr = 0;
-      if (vCorrNorm > 0.06 && vMsRatio > 0.04) {
-        const cNorm = vCorrNorm >= 0.56 ? 1 : (vCorrNorm - 0.06) / 0.5;
-        const powEst = cNorm * Math.sqrt(cNorm);
-        const msNorm = vMsRatio >= 0.48 ? 1 : (vMsRatio - 0.04) / 0.44;
-        const vEst = powEst * msNorm;
-        targetVocalCorr = vEst < 1 ? vEst : 1;
+      if (vCorrNorm > 0.08) {
+        const t = vCorrNorm >= 0.44 ? 1 : (vCorrNorm - 0.08) / 0.36;
+        targetVocalCorr = t * t * (3 - 2 * t);
       }
-      if (wasSilent) {
+      const exactMonoOnset =
+        wasSilent && Math.abs(lVocal - rVocal) <= 1e-4 * (Math.abs(lVocal) + Math.abs(rVocal));
+      if (exactMonoOnset) {
         smoothedVocalCorr = targetVocalCorr;
       } else {
         smoothedVocalCorr +=
-          (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? cAtk : cRel);
+          (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? ctrAtk : ctrRel);
       }
       const vocalCenterCorr = smoothedVocalCorr;
 
       // Full-range low-band (65–175 Hz kick/beat punch) correlation tracking for Center
       const lowMid = (lLow + rLow) * 0.5;
       const lowSide = (lLow - rLow) * 0.5;
-      const lowWasSilent = lowPwrL + lowPwrR < 1e-6;
       lowPwrL = lowPwrL * ps + lLow * lLow * pa;
       lowPwrR = lowPwrR * ps + rLow * rLow * pa;
       lowPwrM = lowPwrM * ps + lowMid * lowMid * pa;
@@ -1463,26 +1466,18 @@ export class StreamingMatrixUpmix51 {
       const lowTotalPwr = lowPwrL + lowPwrR + 1e-10;
       const rawLowCorr = (2 * lowPwrCross) / lowTotalPwr;
       const lowCorrNorm = rawLowCorr > 1 ? 1 : rawLowCorr < -1 ? -1 : rawLowCorr;
-      const lowMsRatio = (lowPwrM - lowPwrS) / (lowPwrM + lowPwrS + 1e-10);
       let targetLowCorr = 0;
-      if (lowCorrNorm > 0.08 && lowMsRatio > 0.06) {
-        const lcNorm = lowCorrNorm >= 0.56 ? 1 : (lowCorrNorm - 0.08) / 0.48;
-        const lmNorm = lowMsRatio >= 0.48 ? 1 : (lowMsRatio - 0.06) / 0.42;
-        const lEst = lcNorm * Math.sqrt(lcNorm) * lmNorm;
-        targetLowCorr = lEst < 1 ? lEst : 1;
+      if (lowCorrNorm > 0.08) {
+        const lt = lowCorrNorm >= 0.44 ? 1 : (lowCorrNorm - 0.08) / 0.36;
+        targetLowCorr = lt * lt * (3 - 2 * lt);
       }
-      if (lowWasSilent) {
-        smoothedLowCorr = targetLowCorr;
-      } else {
-        smoothedLowCorr +=
-          (targetLowCorr - smoothedLowCorr) * (targetLowCorr > smoothedLowCorr ? cAtk : cRel);
-      }
+      smoothedLowCorr +=
+        (targetLowCorr - smoothedLowCorr) * (targetLowCorr > smoothedLowCorr ? ctrAtk : ctrRel);
       const lowCenterCorr = smoothedLowCorr;
 
       // Full-range air-band (>5.5 kHz snare snap / hi-hat / vocal air) correlation tracking for Center
       const airMid = (lAir + rAir) * 0.5;
       const airSide = (lAir - rAir) * 0.5;
-      const airWasSilent = airPwrL + airPwrR < 1e-6;
       airPwrL = airPwrL * ps + lAir * lAir * pa;
       airPwrR = airPwrR * ps + rAir * rAir * pa;
       airPwrM = airPwrM * ps + airMid * airMid * pa;
@@ -1491,20 +1486,13 @@ export class StreamingMatrixUpmix51 {
       const airTotalPwr = airPwrL + airPwrR + 1e-10;
       const rawAirCorr = (2 * airPwrCross) / airTotalPwr;
       const airCorrNorm = rawAirCorr > 1 ? 1 : rawAirCorr < -1 ? -1 : rawAirCorr;
-      const airMsRatio = (airPwrM - airPwrS) / (airPwrM + airPwrS + 1e-10);
       let targetAirCorr = 0;
-      if (airCorrNorm > 0.06 && airMsRatio > 0.04) {
-        const acNorm = airCorrNorm >= 0.56 ? 1 : (airCorrNorm - 0.06) / 0.5;
-        const amNorm = airMsRatio >= 0.48 ? 1 : (airMsRatio - 0.04) / 0.44;
-        const aEst = acNorm * Math.sqrt(acNorm) * amNorm;
-        targetAirCorr = aEst < 1 ? aEst : 1;
+      if (airCorrNorm > 0.08) {
+        const at = airCorrNorm >= 0.44 ? 1 : (airCorrNorm - 0.08) / 0.36;
+        targetAirCorr = at * at * (3 - 2 * at);
       }
-      if (airWasSilent) {
-        smoothedAirCorr = targetAirCorr;
-      } else {
-        smoothedAirCorr +=
-          (targetAirCorr - smoothedAirCorr) * (targetAirCorr > smoothedAirCorr ? cAtk : cRel);
-      }
+      smoothedAirCorr +=
+        (targetAirCorr - smoothedAirCorr) * (targetAirCorr > smoothedAirCorr ? ctrAtk : ctrRel);
       const airCenterCorr = smoothedAirCorr;
 
       const antiCorr = corrNorm < 0 ? (corrNorm < -1 ? 1 : -corrNorm) : 0;
@@ -1738,6 +1726,8 @@ export class StreamingMatrixUpmix51 {
     const pa = this.pwrAlpha;
     const cAtk = this.corrAttackAlpha;
     const cRel = this.corrReleaseAlpha;
+    const ctrAtk = this.centerAttackAlpha;
+    const ctrRel = this.centerReleaseAlpha;
     let pwrL = this.pwrL;
     let pwrR = this.pwrR;
     let pwrCross = this.pwrCross;
@@ -1839,7 +1829,7 @@ export class StreamingMatrixUpmix51 {
       const pwrM = 0.25 * (pwrL + pwrR + twoCross);
       const pwrS = 0.25 * (pwrL + pwrR - twoCross);
 
-      const wasSilent = vPwrL + vPwrR < 1e-6;
+      const wasSilent = vPwrL + vPwrR < 1e-7;
       vPwrL = vPwrL * ps + lVocal * lVocal * pa;
       vPwrR = vPwrR * ps + rVocal * rVocal * pa;
       vPwrM = vPwrM * ps + vMid * vMid * pa;
@@ -1849,28 +1839,25 @@ export class StreamingMatrixUpmix51 {
       const vTotalPwr = vPwrL + vPwrR + 1e-10;
       const rawVCorr = (2 * vPwrCross) / vTotalPwr;
       const vCorrNorm = rawVCorr > 1 ? 1 : rawVCorr < -1 ? -1 : rawVCorr;
-      const vMsRatio = (vPwrM - vPwrS) / (vPwrM + vPwrS + 1e-10);
 
       let targetVocalCorr = 0;
-      if (vCorrNorm > 0.06 && vMsRatio > 0.04) {
-        const cNorm = vCorrNorm >= 0.56 ? 1 : (vCorrNorm - 0.06) / 0.5;
-        const powEst = cNorm * Math.sqrt(cNorm);
-        const msNorm = vMsRatio >= 0.48 ? 1 : (vMsRatio - 0.04) / 0.44;
-        const vEst = powEst * msNorm;
-        targetVocalCorr = vEst < 1 ? vEst : 1;
+      if (vCorrNorm > 0.08) {
+        const t = vCorrNorm >= 0.44 ? 1 : (vCorrNorm - 0.08) / 0.36;
+        targetVocalCorr = t * t * (3 - 2 * t);
       }
-      if (wasSilent) {
+      const exactMonoOnset =
+        wasSilent && Math.abs(lVocal - rVocal) <= 1e-4 * (Math.abs(lVocal) + Math.abs(rVocal));
+      if (exactMonoOnset) {
         smoothedVocalCorr = targetVocalCorr;
       } else {
         smoothedVocalCorr +=
-          (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? cAtk : cRel);
+          (targetVocalCorr - smoothedVocalCorr) * (targetVocalCorr > smoothedVocalCorr ? ctrAtk : ctrRel);
       }
       const vocalCenterCorr = smoothedVocalCorr;
 
       // Full-range low-band (65–175 Hz kick/beat punch) correlation tracking for Center
       const lowMid = (lLow + rLow) * 0.5;
       const lowSide = (lLow - rLow) * 0.5;
-      const lowWasSilent = lowPwrL + lowPwrR < 1e-6;
       lowPwrL = lowPwrL * ps + lLow * lLow * pa;
       lowPwrR = lowPwrR * ps + rLow * rLow * pa;
       lowPwrM = lowPwrM * ps + lowMid * lowMid * pa;
@@ -1879,26 +1866,18 @@ export class StreamingMatrixUpmix51 {
       const lowTotalPwr = lowPwrL + lowPwrR + 1e-10;
       const rawLowCorr = (2 * lowPwrCross) / lowTotalPwr;
       const lowCorrNorm = rawLowCorr > 1 ? 1 : rawLowCorr < -1 ? -1 : rawLowCorr;
-      const lowMsRatio = (lowPwrM - lowPwrS) / (lowPwrM + lowPwrS + 1e-10);
       let targetLowCorr = 0;
-      if (lowCorrNorm > 0.08 && lowMsRatio > 0.06) {
-        const lcNorm = lowCorrNorm >= 0.56 ? 1 : (lowCorrNorm - 0.08) / 0.48;
-        const lmNorm = lowMsRatio >= 0.48 ? 1 : (lowMsRatio - 0.06) / 0.42;
-        const lEst = lcNorm * Math.sqrt(lcNorm) * lmNorm;
-        targetLowCorr = lEst < 1 ? lEst : 1;
+      if (lowCorrNorm > 0.08) {
+        const lt = lowCorrNorm >= 0.44 ? 1 : (lowCorrNorm - 0.08) / 0.36;
+        targetLowCorr = lt * lt * (3 - 2 * lt);
       }
-      if (lowWasSilent) {
-        smoothedLowCorr = targetLowCorr;
-      } else {
-        smoothedLowCorr +=
-          (targetLowCorr - smoothedLowCorr) * (targetLowCorr > smoothedLowCorr ? cAtk : cRel);
-      }
+      smoothedLowCorr +=
+        (targetLowCorr - smoothedLowCorr) * (targetLowCorr > smoothedLowCorr ? ctrAtk : ctrRel);
       const lowCenterCorr = smoothedLowCorr;
 
       // Full-range air-band (>5.5 kHz snare snap / hi-hat / vocal air) correlation tracking for Center
       const airMid = (lAir + rAir) * 0.5;
       const airSide = (lAir - rAir) * 0.5;
-      const airWasSilent = airPwrL + airPwrR < 1e-6;
       airPwrL = airPwrL * ps + lAir * lAir * pa;
       airPwrR = airPwrR * ps + rAir * rAir * pa;
       airPwrM = airPwrM * ps + airMid * airMid * pa;
@@ -1907,20 +1886,13 @@ export class StreamingMatrixUpmix51 {
       const airTotalPwr = airPwrL + airPwrR + 1e-10;
       const rawAirCorr = (2 * airPwrCross) / airTotalPwr;
       const airCorrNorm = rawAirCorr > 1 ? 1 : rawAirCorr < -1 ? -1 : rawAirCorr;
-      const airMsRatio = (airPwrM - airPwrS) / (airPwrM + airPwrS + 1e-10);
       let targetAirCorr = 0;
-      if (airCorrNorm > 0.06 && airMsRatio > 0.04) {
-        const acNorm = airCorrNorm >= 0.56 ? 1 : (airCorrNorm - 0.06) / 0.5;
-        const amNorm = airMsRatio >= 0.48 ? 1 : (airMsRatio - 0.04) / 0.44;
-        const aEst = acNorm * Math.sqrt(acNorm) * amNorm;
-        targetAirCorr = aEst < 1 ? aEst : 1;
+      if (airCorrNorm > 0.08) {
+        const at = airCorrNorm >= 0.44 ? 1 : (airCorrNorm - 0.08) / 0.36;
+        targetAirCorr = at * at * (3 - 2 * at);
       }
-      if (airWasSilent) {
-        smoothedAirCorr = targetAirCorr;
-      } else {
-        smoothedAirCorr +=
-          (targetAirCorr - smoothedAirCorr) * (targetAirCorr > smoothedAirCorr ? cAtk : cRel);
-      }
+      smoothedAirCorr +=
+        (targetAirCorr - smoothedAirCorr) * (targetAirCorr > smoothedAirCorr ? ctrAtk : ctrRel);
       const airCenterCorr = smoothedAirCorr;
 
       const antiCorr = corrNorm < 0 ? (corrNorm < -1 ? 1 : -corrNorm) : 0;
